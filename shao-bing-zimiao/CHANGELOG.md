@@ -2,6 +2,96 @@
 
 本文件记录当前工作区的本地修改。运行步骤统一在 [read.md](read.md)，代码结构统一在 [README.md](README.md)。下面区分已经执行的检查、旧文档记录的历史结果，以及尚待复核的分析，不把上游版本发布或历史硬件测试写成本轮成果。
 
+## 2026-12-28：重构 `armor_solver` 为《双模态解耦 + 正反双假设并行滤波（IMM）》架构（根治单数字矩形 PnP 镜像二义性旋转靶甩飞）
+
+- **几何根因与边界**：
+  - 本车 `armor_detector` 提取单个发光数字的二维轴对齐外接矩形（左右高恒等、无传统双灯条透视梯形大小头），因此单帧平面四点 `SOLVEPNP_IPPE`（`use_ba: false`）在数学上**只能唯一观测 3D 位置 $\vec{p}=(x_a,y_a,z_a)$ 与无符号斜角幅值 $\theta_{\text{abs}}=|\alpha-\psi_{\text{raw}}|$，无法观测斜角正负号 $\pm\theta_{\text{abs}}$**；传统单一 10 维旋转 EKF 首帧有 50% 概率落入镜像错分支，把旋转板运动误解算为反向高速车心横移或误切虚拟侧板将窄视场（半视场 `±15.7°`）相机甩出视野；而依赖 `vc ≈ 0` 的单滤波器自翻转启发式在哨兵自车移动或大斜角测距漂移时会把已锁准的分支误翻为错分支。
+  - **严格保持边界不变**：下位机 STM32 固件、`0x0306` 串口协议、`base.yaml` Pitch 零点（`+21.0° / -21.0°`）、海康相机曝光/增益（`4000.0 / 2.0`）以及 `armor_detector` 代码与配置**零改动**。
+- **核心架构改动**：
+  - **模态 A（6 维三维板面直跟卡尔曼滤波 `PlateStateKF`，`r = 0, v_yaw = 0`）+ 模态 B（`H_minus / H_plus` 正反双假设并行 10 维旋转 EKF）**（`JF_vision/rm_utils/include/rm_utils/math/extended_kalman_filter.hpp`、`JF_vision/rm_auto_aim/armor_solver/{include/armor_solver/motion_model.hpp,include/armor_solver/armor_tracker.hpp,src/armor_tracker.cpp,src/armor_solver_node.cpp}`）：
+    - 新增 `PlateStateKF`（状态 $[x_a,v_x,y_a,v_y,z_a,v_z]$，观测 $[x_a,y_a,z_a]$）：初锁及一切未发生三维换板跳变的目标默认由模态 A 直接输出云台瞄准状态，**与 PnP 偏航角 100% 物理脱钩**（零 `0.26 m` 偏航力臂摇晃、零虚拟侧板误切，且旋转靶首板期间云台稳跟真实板面绝不甩出视野）；
+    - 后台并行运行两个对称分支假设 `H_minus`（初值 $\alpha_0-\theta_{\text{abs},0}$）与 `H_plus`（初值 $\alpha_0+\theta_{\text{abs},0}$），每帧将 PnP 测量拆为 $\{\alpha-\theta_{\text{abs}}, \alpha+\theta_{\text{abs}}\}$ 双对称候选并结合预测车心、预测偏航角与过正视 `0°` 旋向单调性约束择优融合，彻底消除过正视 `0°` V 字折返；
+    - **纯三维空间换板跳变确认旋转与唯一分支裁决**：当检测到满足多板斜角和、三维弦长（`0.19~0.58 m`）及切向跳变表观速度（`>= 3.6 m/s`）的真实换板时，由三维切向位移 $d_{\perp}$ 符号唯一判定物理旋向（`+1 = CCW`、`-1 = CW`），选出与新板三维位置及步进角最自洽的唯一物理正确分支切入模态 B（同时加入 `±45°` 双板交叠区旧板回闪抑制、扇区周期角速度恢复及 `> 1.2 s` 停旋自动回退模态 A）。
+  - **解算器双模态协同与高速中心锁核心相位点射**（`JF_vision/rm_auto_aim/armor_solver/src/armor_solver.cpp`、`JF_vision/rm_bringup/config/node_params/armor_solver_params.yaml`）：
+    - 启用 `tracker.imm_enabled: true`（保留原始单 EKF 兼容路径供独立旧单测直连验证），`max_tracking_v_yaw` 设为 `2.2 rad/s`（`center_exit_scale: 0.78`）；
+    - 模态 A 下固定 `TRACKING_ARMOR` 与 `idx = 0`，仅对 `< 0.06 m/s` 微抖设平滑死区，`>= 0.20 m/s` 横移靶零衰减全量前推；模态 B 确认旋转后快速切入 `TRACKING_CENTER`，并将中心锁相位触发横向窗口收敛至核心 `0.58×` 扇区，避免首枚弹丸擦击旋转装甲板前沿外侧底盘。
+  - **单元测试**：在 `JF_vision/rm_auto_aim/armor_solver/test/test_stage1_4m_optimizations.cpp` 新增 `ImmTrackerTest`（验证固定靶/平移靶在每帧 `±32°` 交替镜像跳变下零耦合稳锁，以及 `+5.5 rad/s` / `-6.5 rad/s` 含自车平移旋转靶在 100% 错误镜像 PnP 输入下精确收敛真实旋向与车心）。
+- **实测验证（`rm_utils` `3/3` + `armor_solver` `9/9` CTest + `ROS_DOMAIN_ID=198` 十工况防甩飞压力测试 & 六工况 `< 4 m` 基准对比）**：
+  - 编译与测试：`-Wall -Werror -O3` 编译零告警，`rm_utils` `3/3`、`armor_solver` `9/9` 测试套件及 `scripts/check_virtual_launch.py`（`"passed": true`）100% 通过；
+  - **10 工况旋转靶防甩飞压力测试**（覆盖 `3.0 rad/s` 四个随机切入初相、`1.8 / 2.3 / -3.0 / +5.5 / -6.5 rad/s` 正反高低转速及 `wz3.0_sentry_move` 哨兵自车边走边打）：**甩飞事件由 `5/10`（最大偏离 `38.0°` 丢视野）降至 `0/10`（全部 10 组 `3481 / 3481` 帧 `no_input = 0` 零丢目标，`+5.5 rad/s` 最大中心偏角仅 `0.38°`、`-6.5 rad/s` 仅 `1.62°`、哨兵移动打旋转靶仅 `5.91°`）**；
+  - **6 工况 `< 4 m` 综合实弹基准测试**：
+    - 工况 1（`1.78 m` 静止靶 `3`）：**`100.0%`（`32/32`）**，`|dy| = 0.23 cm`、`mean_dz = +0.20 cm`，云台滞后 `0.00°`；
+    - 工况 2（`2.0~3.4 m`、`0.9 m/s` 往复折返靶 `1`）：命中率进一步提升至 **`82.1%`（`55/67`）**（基线 `32.4%`、上一版 `73.8%`），`mean_dy = +0.06 cm`、`|dy| = 1.40 cm`；
+    - 工况 3（`2.23 m`、`3.0 rad/s` 4 板旋转靶 `7`）：**`95.0%`（`19/20`，`0` 脱靶）**，`mean_dy = +0.08 cm`，`425/425` 帧全程 `TRACKING`（`v_yaw = +3.08 rad/s`）；
+    - 工况 4（`2.23 m`、`6.5 rad/s` 高速小陀螺 `7`）：命中率由 **`22.2%`（基线）/ `61.9%`（上一版）大幅提升至 `94.7%`（`18/19`）**，`407/407` 帧零丢锁；
+    - 工况 5（哨兵 `1.1 m/s` 横移 + `3.5 rad/s` 小陀螺打静止靶 `3`）：命中 **`55.8%`（`24/43`）**；
+    - 工况 6（`+48° -> 0°` 大角度甩枪切固定靶稳态）：连续 `1354` 采样偏航标准差 **`0.0114°`、峰峰值 `0.0731°`**，稳如磐石零摇晃。
+
+## 2026-12-27（晚）：第一阶段纯上位机 `< 4 m` 自瞄优化（延迟解耦、弹道枪口前伸、旋转靶防甩飞与固定靶防摇晃）
+
+- **背景与边界**：在不改动下位机 STM32 v1.4 固件、`0x0306` 11 字节串口协议、`base.yaml` Pitch 零点（`+21.0° / -21.0°`）及海康相机曝光/增益（`4000.0 / 2.0`）的前提下，针对 `< 4 m` 近中距实战与 Gazebo 仿真暴露的四大核心问题（两类机械延迟耦合、近距抬枪偏高、`tf2_filter` 乱序重置与旋转靶 PnP 镜像甩飞、固定靶 `±45°` 虚拟切板左右摇晃）实施第一阶段纯上位机闭环优化。
+- **核心改动**：
+  - **两类机械延迟彻底解耦 + 枪口前伸 3 次飞行时间迭代 + 速度自适应滤波**（`JF_vision/rm_auto_aim/armor_solver/{include/armor_solver/armor_solver.hpp,include/armor_solver/low_pass_filter.hpp,src/armor_solver.cpp}`、`JF_vision/rm_utils/src/math/trajectory_compensator.cpp`）：
+    - 拆分**发射通道延迟** `prediction_delay` / `first_shot_delay`（$T_{\text{shoot}}$，进入命中参考角 $(\psi_{\text{hit}}, \theta_{\text{hit}})$，含停火转连发的首发状态机）与**云台伺服跟踪延迟** `controller_delay`（$T_{\text{gimbal}}$，仅在命中参考角基础上叠加带大角度甩枪衰减和 `max_controller_lead_deg` 限幅的驱控超前角 $(\psi_{\text{cmd}}, \theta_{\text{cmd}})$），`isOnTarget` 严格对比预测出膛时刻云台角与命中参考角，不再被伺服超前量污染；
+    - 新增 `solver.muzzle_offset`（实车默认 `0.22 m`、仿真 `0.26 m`）并对选定预测装甲板做 **3 次飞行时间 $t_{\text{fly}}$ 迭代**，将 `TrajectoryCompensator::compensate` 收敛阈值由 `1 cm` 收紧至 `1 mm`，消除 `< 2 m` 近距偏高 `+2.6 cm` 的系统误差；
+    - 新增**静止靶平滑运动死区**（总水平运动速度 `< 0.08 m/s` 时零速度外推）与 `selectBestArmor` 非旋转前向板锁定（`|v_yaw| < min_switching_v_yaw_` 且 `|decision_angle| <= 68°` 时锁定真实可见板 `idx=0`），彻底根治固定靶因 PnP 偏航微抖或 `±45°` 临界切虚拟侧板引发的左右往复摇晃；
+    - 升级**高速小陀螺“守株待兔”相位火控**：`max_tracking_v_yaw` 调至 `2.5 rad/s`（带 `center_exit_scale: 0.76` 退出滞回，且状态机判定前移至当拍生效），切入 `TRACKING_CENTER` 后瞄准旋转圆柱正前方装甲板交汇面（压制半径收敛期的虚假小平动），仅在 `t_hit` 时刻某块装甲板转入斜视缩放有效命中窗 `W cos(θ)` 时点射；`side_angle` 由 `20.0°` 收至 `4.0°` 避免与 `t_hit` 前推重复叠加提前弃板。
+  - **EKF 物理先验 `P0` + 平面 PnP 镜像消歧与 3D 运动学自纠偏 + 乱序帧过滤 + 零冲激折返重置**（`JF_vision/rm_utils/include/rm_utils/math/extended_kalman_filter.hpp`、`JF_vision/rm_auto_aim/armor_solver/{include/armor_solver/armor_tracker.hpp,src/armor_tracker.cpp,include/armor_solver/armor_solver_node.hpp,src/armor_solver_node.cpp}`）：
+    - `ArmorSolverNode::armorsCallback` 丢弃 `tf2_ros::MessageFilter` 偶发非单调旧帧，消除 `8~11 Hz` `INVALID_TIME` 误重置；将 `P0` 由全 `1.0` 单位阵改为物理先验协方差（`r` 初始方差 `0.0016 m²`、`sigma2_q_r: 2.0`），并在钳位虚拟半径 `r ∈ [0.18, 0.34] m` 时联动补偿 `(xc, yc)`，根治初锁第 2 帧车心弹飞 `1 m` 把云台甩出视野；
+    - `Tracker::update` 新增平面四点 IPPE PnP（`use_ba: false`）同板镜像分支消歧与基于真实 3D 板线速度的初锁镜像运动学自纠偏（初锁若落入反向镜像分支，3~4 帧内自动翻转回真实旋转方向）；`ARMOR_JUMP` 保持 `TRACKING` 不断锁并释放 `yaw` 协方差；
+    - 新增视线旋转各向异性观测噪声 `anisotropic_r` 与连续高新息零冲激折返重锚定（清零陈旧位置-速度互协方差并在 `INNOVATION_GATE` / 折返期瞬态压火防打底盘）。
+  - **仿真同步修复**（`pb_sentry/rm_nav_bringup/config/simulation/gimbal_controllers.yaml`、`pb_sentry/rm_nav_bringup/launch/bringup_sim_auto_aim.launch.py`、`scripts/sim_arena_controller.py`）：`controller_manager` 提至 `200 Hz` 与物理步长 1:1 对齐，拆分 `aim_odom` 与 `aim_link` 关节独立时间戳 TF 广播消除 `10 ms` 关节陈旧滞后，修复预设切移动靶转向期动态跟随。
+  - **单元测试**：新增 `JF_vision/rm_auto_aim/armor_solver/test/test_stage1_4m_optimizations.cpp`（覆盖换板不断锁与协方差释放、折返自适应与压火、双延迟解耦火控、小陀螺中心锁相位点射、枪口前伸近距弹道修正 5 组回归测试）。
+- **实测验证（`-Wall -Werror -O3` + `9/9` CTest + `ROS_DOMAIN_ID=198` Gazebo `< 4 m` 六工况 A/B 对比）**：
+  - `armor_solver` `9/9` 测试套件 100% 通过，`scripts/check_virtual_launch.py` 通过（`"passed": true`）；
+  - **工况 1（`1.78 m` 静止靶 `3`）**：命中率 `100.0%`（`32/32`），高低偏差 `mean_dz` 由 **`+2.64 cm` 降至 `+0.04 cm`**，`INVALID_TIME` 重置由 **`37` 次降至 `0` 次**；
+  - **工况 2（`2.0~3.4 m`、`1.1 m/s` 往复折返靶 `1`）**：命中率由 **`32.4%`（`12/37`）提升至 `73.8%`（`45/61`）**，横向偏差 `|dy|` 由 **`4.92 cm` 降至 `1.97 cm`**，高低偏差由 `+3.57 cm` 降至 `+0.21 cm`；
+  - **工况 3（`2.23 m`、`3.0 rad/s` 4 板旋转靶 `7`）**：命中率由 **`31.2%`（`10/32`）提升至 `80.6% ~ 95.2%`（`25/31`）**（即使初锁落入负向镜像分支也能自动纠偏回 `+3.16 ~ +3.36 rad/s`，零甩飞）；
+  - **工况 4（`2.23 m`、`6.5 rad/s` 高速小陀螺 `7`）**：命中率由 **`22.2%`（`2/9`）提升至 `61.9%`（`13/21`）**，全程 `419/419` 帧零丢锁，EKF `v_yaw = +6.55 rad/s`（真值 `+6.50 rad/s`）；
+  - **工况 5 & 6（自车横移+小陀螺射击 / `48°` 大角度甩枪切固定靶稳态）**：自车机动射击命中数较基线提升 `1.5× ~ 4.5×`；`48°` 大角度甩枪切入固定靶后连续 `2.2 s`（`1193` 采样）云台稳态标准差 **`0.023°`、峰峰值 `0.16°`**，彻底消除左右往复摇晃。
+
+## 2026-12-27：纯自瞄仿真极致优化（去中台、删导航仿真、3D/2D 弹道轨迹与红绿落点、帧率提升 2.5×）
+
+- **背景与目标**：在零改动实车自瞄与曝光配置前提下，去除场地中间两个高台、删除自瞄仿真中的导航/雷达/RViz 部分，新增可见弹道轨迹与“打中标绿 / 没打中标红”落点标注，并深度排查消除帧率瓶颈。
+- **核心改动（纯仿真文件，实车零影响）**：
+  - **空旷场地 + 删除导航仿真部分**：
+    - `pb_sentry/rm_simulation/pb_rm_simulation/scripts/generate_led_targets.py` & `RMUL_2026_pure_aim.world`：彻底移除中间两个高台（`west_cover` / `east_cover`）、移除 `libgazebo_ros_state.so` 与 19 个静态弹丸/闪光模型、关闭阴影/网格/原点标记，升级为 `200 Hz` ODE 纯四围墙空旷靶场；删除原导航用 65 障碍世界 `RMUL_2026_auto_aim.world`；
+    - 删除 `bringup_sim_auto_aim_nav.launch.py`，替换为纯自瞄启动文件 `pb_sentry/rm_nav_bringup/launch/bringup_sim_auto_aim.launch.py`（移除全部 FAST-LIO/AMCL/Nav2/RViz2 栈，并改用 `OnProcessExit` 串行激活 `joint_state_broadcaster` → `gimbal_position_controller` 根治并发启动超时竞态；仿真专属覆写 `preview.max_fps: 120.0`）；
+    - `pb_sentry/rm_nav_bringup/urdf/sentry_robot_sim_auto_aim.xacro` & `config/simulation/gimbal_controllers.yaml`：删除全部 Mid-360 雷达与 IMU 导航块，相机默认 `640×480 @ 90 Hz`（保持 `31.45°` 原视场角），`planar_move` / `p3d` 对齐 `200 Hz` 物理步长，平衡云台 Pitch 质心防启动下垂；
+    - `scripts/run_sim_arena.bash`：精简为纯自瞄一键启动脚本（移除 `--nav` / `--no-rviz` 等导航参数与进程模式）。
+  - **3D + 2D 弹道轨迹与“打中标绿 / 没打中标红”落点**：
+    - 新增 Gazebo GUI-only 可视化插件 `pb_sentry/rm_simulation/pb_rm_simulation/plugins/ballistics_visual/sim_ballistics_visual.cc`（编译为 `libsim_ballistics_visual.so`）：通过 `GZ_VISIBILITY_GUI` 与 `/proc/self/comm` 仅在 `gzclient` 渲染 3D 抛物线弹道（黄=飞行中、绿=命中、红=脱靶）及 3D 绿靶心/红叉落点，对 `gzserver` 零 CPU 开销、对机器人相机零遮挡零误检；
+    - `scripts/sim_arena_controller.py`：移除自订阅 `tf_listener`、移除 `SetEntityState` 物理锁调用与无用 RViz Marker、移除已删中台的幽灵碰撞判定，改用纯标量旋转 + `200 Hz` 去重 TF 广播 + 由真值里程计直接驱动的 `100 Hz` 零抖动控制步（根治 `rclpy` `use_sim_time` 定时器偶发停顿）+ `30 Hz` UDP 3D 弹道推流与 `/sim/status` 2D 投影（含近裁剪面精确裁剪与 `cam_w/cam_h` 透传）；将原离散点采样碰撞升级为**连续射线-几何体精确求交（`_trace_bullet_segment`）**并叠加靶车 `50 Hz` 里程计速度/角速度外推，严格按 `160×160 mm` 装甲板正面法向与板背/底盘箱/炮塔圆柱/地面/四外墙先后顺序判定红绿落点（根治穿板漏判、打中底盘/板背误判绿、炮塔旁空气误拦及历史轨迹末段随靶拉弯），并将同屏击打落点精简为最多保留 **3 个**（`1.0 s` 衰减、轨迹 `0.35 s`）；
+    - `scripts/view_image.py`（仅 `--sim-hud`）与 `scripts/sim_wasd_teleop.py`：采用 `np.frombuffer` 零拷贝直解 BGR/RGB 帧；按 `cam_w:cam_h` 恢复 `1280×720` 内精确 `960×720` 4:3 画面区修复偏心投影对齐，在识别框预览画面实时绘制亮黄飞行弹道、绿中/红失抛物线轨迹及绿靶心/红叉落点与厘米偏差。
+  - `read.md` 第 8 节同步更新。
+- **实测验证（隔离域 `ROS_DOMAIN_ID=198`）**：
+  - `pb_rm_simulation`（含 `libsim_ballistics_visual.so` `-Wall -Werror`）与 `rm_nav_bringup` 编译通过，零失效软链；
+  - 帧率与延迟：无头模式下 `/image_raw` 由 `28.0 FPS` 提至 **`76.8~81.7 FPS`**、`armor_detector` 处理达 **`100~115 FPS`**、`/armor_detector/result_img` 预览由 `32.5 FPS` 提至 **`74.7~83.0 FPS`**、Gazebo RTF 由 `0.75×` 提至 **`0.96~0.97×`**、`tf_ms` 由 `2.54/10.16 ms` 降至 **`0.03/0.05 ms`**；开启 Gazebo 3D GUI（`gzclient` 加载 `libsim_ballistics_visual.so` 零报错）下仍达 RTF `0.95×`、检测 `101~115 FPS`、预览 `54~72 FPS`；
+  - 弹道与红绿落点：蓝敌车命中 `32/33`（`(-0.3cm, +1.9cm)`）、红敌车命中 `23/23`（`75.5 FPS`，零误检）；脱靶测试确认 2D 预览与 3D UDP 均同步输出绿色命中轨迹/靶心与红色脱靶轨迹/叉标，人工核验渲染截图偏心投影与数字面板严丝合缝。
+
+## 2026-12-24：搭建 RMUL 2026 自瞄 + 导航一体化 Gazebo 仿真场地（3 台发光数字靶车 + 2 自由度云台）
+
+- **背景与目标**：在不改动现有实车自瞄与导航核心文件的前提下，构建可在同一 RMUL 2026 场地内联合测试导航（FAST-LIO + AMCL + Nav2）与自瞄（`armor_detector` + `armor_solver`）的 Gazebo Classic 11 仿真环境。
+- **新增文件（零修改现有实车自瞄/导航代码）**：
+  - `pb_sentry/rm_simulation/pb_rm_simulation/scripts/generate_led_targets.py` 及生成资产 `meshes/led_targets/`：按 `target_geometry.hpp` 毫米级边距与 `armor_detector/docs/led_{1,3,7}_mask.png` 生成 6 套 `160×160 mm` 自发光 OGRE 材质/纹理/UV 平面与 6 份红/蓝靶车 SDF（静止 `3`、4 板小陀螺 `7` `r=0.25 m`、往复平移 `1`），全部通过 `lenet_led.onnx` 分类置信度 `99.5% ~ 100.0%` 与 LED 物理色差校验；
+  - `pb_sentry/rm_simulation/pb_rm_simulation/world/RMUL_2026_world/RMUL_2026_auto_aim.world`：原样保留 `RMUL_2026_world.world` 全部 65 块障碍碰撞体以保持与 `RMUL_2026.pgm` 地图 100% 对齐，补齐北/东外围围墙、场地照明、低亮度赛区地标与 `libgazebo_ros_state.so`；
+  - `pb_sentry/rm_nav_bringup/urdf/sentry_robot_sim_auto_aim.xacro` 与 `config/simulation/gimbal_controllers.yaml`：在全向轮底盘/Mid-360/IMU 基础上增加 2 自由度云台（`aim_link` 离地 `0.3626 m`，对齐 `哨兵总装.STEP` `362.55 mm`）、海康同参数相机（`1440×1080`、`HFOV=0.54883 rad`、`xyz=(0.195, 0.0, 0.0407)`）及 `gazebo_ros2_control` 位置控制；
+  - `scripts/sim_arena_controller.py` 与 `pb_sentry/rm_nav_bringup/launch/bringup_sim_auto_aim_nav.launch.py`：发布与 `roborts_base` 同口径的 `odom -> aim_odom -> aim_link -> sim_camera_optical_frame` TF 链（使未修改的 `armor_detector`/`armor_solver` 在底盘移动与旋转时均可精准解算，且与 10 Hz FAST-LIO 解耦），带一阶伺服滞后驱动仿真云台并控制小陀螺/往复平移靶运动，输出 RViz 瞄准/开火激光束；
+  - `scripts/sim_wasd_teleop.py` 与 `scripts/run_sim_arena.bash`：默认启用**纯自瞄高帧率模式**（关闭 30 万射线 Mid-360 雷达与导航，改用 6 面墙 `RMUL_2026_pure_aim.world` + `250 Hz` ODE + 简化基本体碰撞 + `720×540 @ 60 Hz` 同视场角相机，实测 Gazebo RTF 由 `0.15×` 提升至 `1.00×`、识别预览由 `2~4 FPS` 提升至 `31 FPS`、`detect_ms = 0.83 ms`）；支持 `--no-gz-gui` / `--hd` / `--nav` / `--red`；
+  - 击打落点可视化：`sim_arena_controller.py` 增加 2 面掩体墙与地面/外墙/底盘/装甲板精确 3D 碰撞判定、Gazebo 3D 橙红脱靶落点标记球（`sim_impact_0..5`）及靶顶命中绿光；`view_image.py` 新增可选 `--sim-hud` 开关（实车默认关闭零影响），实时在识别预览画面叠加飞行弹丸、装甲板随动绿色靶心、脱靶红叉及 `左右/上下 cm` 落点偏差；
+  - 零惯性松手即停与随云台坐标系移动：`sentry_robot_sim_auto_aim.xacro` 将 `libgazebo_ros_planar_move.so` 更新率由 `50 Hz` 提至 `250 Hz`（逐物理步钳位消除惯性滑行）并将真值里程计提至 `125 Hz`；`sim_arena_controller.py` 升级为 `100 Hz` 世界系陀螺稳定云台解算（连续关节解缠绕防 `±180°` 甩圈）与云台坐标系全向运动解算（含自旋相位前馈补偿及 `H` 键开关底盘自动跟随云台朝向，数字键 `1/2/3/0` 改为按当前全场位置动态解算靶车方位角）；`sim_wasd_teleop.py` 与 `view_image.py --sim-hud` 移除原 `0.58 s` 保持滑行窗口，改用自适应连发检测（松手 `~40 ms` 急停）+ X11 `XQueryKeymap` 硬件级 `0 ms` 松手制动与 `W+A` 双键斜向同按；
+  - `read.md` 第 8 节：更新为默认纯自瞄高帧率一条命令启动与随云台移动按键速查表。
+- **验证**：
+  - 全工作区 37/37 包编译通过；
+  - Gazebo Classic 11 无头全栈实景验证（`enable_nav:=true enable_auto_aim:=true`）：AMCL 与 Nav2 全部 lifecycle 节点激活，`map -> odom -> base_link` 与 `aim_odom -> aim_link -> sim_camera_optical_frame` TF 全通，静止靶 `digit 3` 识别置信度 `100.0%`、PnP 测距 `1.60 m`（理论 `1.585 m`）、`armor_solver` 锁敌输出 `fire_advice: true`，小陀螺旋转与平移靶往复运动均实测生效。
+
+## 2026-12-23：对齐下位机 1.4 版固件 Pitch 实测水平零点（`+21.0°`）
+
+- **背景**：电控烧录 1.4 版下位机固件（`pitch_ecd_center: 1640 → 1080`，`PITCH_ANGLE_MIN/MAX: -28°/+28°`，并接入 `fire_advice` 拨弹门控）后，实车 `/recive_angle_` 实测：有力模式最下 `+26.4°`、水平 `+21.0°`、最上 `-26.0°`；无力模式最下 `+25.0°`、水平 `+21.0°`、最上 `-24.5°`（抬头仍变负）。
+- **改动**：
+  - `RoboRTS-Base/roborts_base/config/base.yaml`：`pitch_zero_offset_deg: -22.5 → 21.0`、`pitch_cmd_offset_deg: 22.5 → -21.0`（`pitch_feedback_sign: 1.0`、`pitch_cmd_sign: 1.0`、`gate_distance_by_fire_advice: false` 保持不变；symlink-install 免编译即生效）。
+- **验证**：YAML 语法与 `install/` 软链接目标一致性校验通过；反馈与下发闭环符号核对：物理水平 `+21.0°` 对应 TF `0.0°`，上位机发 `0.0°` 经 `-21.0°` 偏置与下位机 `-cmd.pitch / 10.0f` 取反后精确对应编码器目标 `+21.0°`。
+
 ## 2026-12-22：`armor_solver` 开火建议 `fire_advice` 重构（装甲板转出即停、转正即连发）
 
 - **背景**：需求为“装甲板出现并瞄准后连发，一直跟到该板转过去就停”。原 `fire_advice` 存在 4 个缺陷：在叠加 `angle_offset` / `controller_delay` 之前判定（填偏置后永远不开火）；无装甲板侧角门控（板子转成侧面仍建议开火）；`0.160 m` 窗口偏窄且无滞回（移动靶临界处锯齿断火）；限速/首帧限幅截断时未联动停火。

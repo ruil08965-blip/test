@@ -30,7 +30,8 @@ public:
   }
 
   // 更新滤波器（yaw 沿最短角路径滤波，pitch 线性滤波；dt_sec 有效时按原 250Hz 物理时间常数折算 alpha）
-  void update(float new_yaw, float new_pitch, double dt_sec = kNominalDtSec)
+  void update(
+    float new_yaw, float new_pitch, double dt_sec = kNominalDtSec, float alpha_override = -1.0f)
   {
     const float wrapped_yaw = wrapDegrees(new_yaw);
     if (interrupted) {
@@ -39,12 +40,18 @@ public:
       pitch_filtered = new_pitch;
       interrupted = false;  // 自动退出中断状态
     } else {
-      float effective_alpha = alpha;
-      if (std::isfinite(dt_sec) && dt_sec > 1e-4 && dt_sec < 0.25 && alpha > 0.0f && alpha < 1.0f) {
+      const float base_alpha =
+        (std::isfinite(alpha_override) && alpha_override >= 0.0f && alpha_override <= 1.0f)
+          ? alpha_override
+          : alpha;
+      float effective_alpha = base_alpha;
+      if (
+        std::isfinite(dt_sec) && dt_sec > 1e-4 && dt_sec < 0.25 && base_alpha > 0.0f &&
+        base_alpha < 1.0f) {
         effective_alpha = static_cast<float>(
-          1.0 - std::pow(1.0 - static_cast<double>(alpha), dt_sec / kNominalDtSec));
+          1.0 - std::pow(1.0 - static_cast<double>(base_alpha), dt_sec / kNominalDtSec));
         if (!std::isfinite(effective_alpha)) {
-          effective_alpha = alpha;
+          effective_alpha = base_alpha;
         } else if (effective_alpha < 0.0f) {
           effective_alpha = 0.0f;
         } else if (effective_alpha > 1.0f) {

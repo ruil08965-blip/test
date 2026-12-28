@@ -1,0 +1,237 @@
+<?xml version="1.0"?>
+<robot name="sentry_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <xacro:arg name="cam_xyz" default="0.195 0.0 0.0407" />
+  <xacro:arg name="cam_rpy" default="0.0 0.0 0.0" />
+  <xacro:arg name="cam_fps" default="90.0" />
+  <xacro:arg name="cam_width" default="640" />
+  <xacro:arg name="cam_height" default="480" />
+  <xacro:arg name="controllers_yaml" default="$(find rm_nav_bringup)/config/simulation/gimbal_controllers.yaml" />
+
+  <link name="dummy"/>
+
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0.0825" rpy="0 0 0" />
+      <mass value="45.1105216119775" />
+      <inertia
+        ixx="1.08378028172776" ixy="0" ixz="0"
+        iyy="1.08378028172776" iyz="0"
+        izz="1.96287157164117" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file://$(find rm_nav_bringup)/meshes/base_link.STL" />
+      </geometry>
+      <material name="white"><color rgba="0.85 0.42 0.15 1" /></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.0825" rpy="0 0 0" />
+      <geometry><box size="0.58 0.58 0.165" /></geometry>
+    </collision>
+  </link>
+
+  <joint name="dummy_joint" type="fixed">
+    <parent link="dummy"/>
+    <child link="base_link"/>
+  </joint>
+
+  <xacro:macro name="omni_wheel" params="name x y">
+    <link name="${name}">
+      <inertial>
+        <origin xyz="0 0 0" rpy="0 0 0" />
+        <mass value="0.5588" />
+        <inertia ixx="0.00126" ixy="0" ixz="0" iyy="0.00126" iyz="0" izz="0.00087" />
+      </inertial>
+      <visual>
+        <origin xyz="0 0 0" rpy="0 0 0" />
+        <geometry><mesh filename="file://$(find rm_nav_bringup)/meshes/${name}.STL" /></geometry>
+        <material name="black"><color rgba="0.1 0.1 0.1 1" /></material>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="0 0 0" />
+        <geometry><sphere radius="0.077" /></geometry>
+      </collision>
+    </link>
+    <joint name="joint_${name}" type="fixed">
+      <origin xyz="${x} ${y} 0" rpy="0 0 0" />
+      <parent link="base_link" />
+      <child link="${name}" />
+    </joint>
+    <gazebo reference="${name}">
+      <material>Gazebo/Black</material>
+      <mu1>0.02</mu1>
+      <mu2>0.02</mu2>
+    </gazebo>
+  </xacro:macro>
+
+  <xacro:omni_wheel name="wheel1" x="0.16263"  y="-0.16263" />
+  <xacro:omni_wheel name="wheel2" x="-0.16263" y="-0.16263" />
+  <xacro:omni_wheel name="wheel3" x="-0.16263" y="0.16263" />
+  <xacro:omni_wheel name="wheel4" x="0.16263"  y="0.16263" />
+
+  <link name="gimbal_yaw_link">
+    <inertial>
+      <origin xyz="0 0 0.06" rpy="0 0 0" />
+      <mass value="0.8" />
+      <inertia ixx="0.004" ixy="0" ixz="0" iyy="0.004" iyz="0" izz="0.004" />
+    </inertial>
+    <visual name="yaw_pedestal">
+      <origin xyz="0 0 0.06" rpy="0 0 0" />
+      <geometry><cylinder radius="0.065" length="0.12" /></geometry>
+      <material name="dark_grey"><color rgba="0.25 0.25 0.28 1" /></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.04" rpy="0 0 0" />
+      <geometry><cylinder radius="0.06" length="0.08" /></geometry>
+    </collision>
+  </link>
+
+  <joint name="gimbal_yaw_joint" type="continuous">
+    <origin xyz="0 0 0.165" rpy="0 0 0" />
+    <parent link="base_link" />
+    <child link="gimbal_yaw_link" />
+    <axis xyz="0 0 1" />
+    <dynamics damping="0.1" friction="0.0" />
+  </joint>
+
+  <link name="gimbal_pitch_link">
+    <inertial>
+      <origin xyz="0.0 0 0.0" rpy="0 0 0" />
+      <mass value="0.6" />
+      <inertia ixx="0.003" ixy="0" ixz="0" iyy="0.004" iyz="0" izz="0.004" />
+    </inertial>
+    <visual name="pitch_head">
+      <origin xyz="0.01 0 0.0" rpy="0 0 0" />
+      <geometry><box size="0.15 0.11 0.09" /></geometry>
+      <material name="gunmetal"><color rgba="0.22 0.24 0.28 1" /></material>
+    </visual>
+    <visual name="barrel">
+      <origin xyz="0.15 0 0.0" rpy="0 1.5707963 0" />
+      <geometry><cylinder radius="0.011" length="0.22" /></geometry>
+      <material name="barrel_dark"><color rgba="0.12 0.12 0.14 1" /></material>
+    </visual>
+    <visual name="camera_body">
+      <origin xyz="0.145 0 0.0407" rpy="0 0 0" />
+      <geometry><box size="0.06 0.036 0.036" /></geometry>
+      <material name="cam_blue"><color rgba="0.15 0.25 0.38 1" /></material>
+    </visual>
+    <collision>
+      <origin xyz="0.02 0 0.0" rpy="0 0 0" />
+      <geometry><box size="0.10 0.08 0.06" /></geometry>
+    </collision>
+  </link>
+
+  <joint name="gimbal_pitch_joint" type="revolute">
+    <origin xyz="0 0 0.1206" rpy="0 0 0" />
+    <parent link="gimbal_yaw_link" />
+    <child link="gimbal_pitch_link" />
+    <axis xyz="0 1 0" />
+    <limit lower="-0.82" upper="0.26" effort="50.0" velocity="10.0" />
+    <dynamics damping="0.08" friction="0.0" />
+  </joint>
+
+  <link name="camera_link"/>
+  <link name="camera_optical_frame"/>
+
+  <joint name="camera_joint" type="fixed">
+    <origin xyz="$(arg cam_xyz)" rpy="$(arg cam_rpy)" />
+    <parent link="gimbal_pitch_link" />
+    <child link="camera_link" />
+  </joint>
+
+  <joint name="camera_optical_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}" />
+    <parent link="camera_link" />
+    <child link="camera_optical_frame" />
+  </joint>
+
+  <gazebo reference="base_link"><material>Gazebo/Orange</material></gazebo>
+  <gazebo reference="gimbal_yaw_link"><material>Gazebo/DarkGrey</material></gazebo>
+  <gazebo reference="gimbal_pitch_link"><material>Gazebo/Grey</material></gazebo>
+
+  <gazebo>
+    <plugin name="mecanum_controller" filename="libgazebo_ros_planar_move.so">
+      <ros>
+        <namespace>/</namespace>
+        <remapping>cmd_vel:=cmd_vel_chassis</remapping>
+        <remapping>odom:=odom</remapping>
+      </ros>
+      <update_rate>200</update_rate>
+      <publish_rate>1</publish_rate>
+      <publish_odom>false</publish_odom>
+      <publish_odom_tf>false</publish_odom_tf>
+      <odometry_frame>odom</odometry_frame>
+      <robot_base_frame>base_link</robot_base_frame>
+      <covariance_x>0.0001</covariance_x>
+      <covariance_y>0.0001</covariance_y>
+      <covariance_yaw>0.01</covariance_yaw>
+    </plugin>
+  </gazebo>
+
+  <gazebo>
+    <plugin name="sentry_ground_truth" filename="libgazebo_ros_p3d.so">
+      <ros>
+        <namespace>/sim</namespace>
+        <remapping>odom:=ground_truth_odom</remapping>
+      </ros>
+      <body_name>dummy</body_name>
+      <frame_name>world</frame_name>
+      <update_rate>200.0</update_rate>
+    </plugin>
+  </gazebo>
+
+  <gazebo reference="camera_link">
+    <sensor name="hik_sim_camera" type="camera">
+      <always_on>true</always_on>
+      <update_rate>$(arg cam_fps)</update_rate>
+      <visualize>false</visualize>
+      <camera name="hik_sim_camera">
+        <horizontal_fov>0.54883</horizontal_fov>
+        <image>
+          <width>$(arg cam_width)</width>
+          <height>$(arg cam_height)</height>
+          <format>R8G8B8</format>
+        </image>
+        <clip>
+          <near>0.10</near>
+          <far>25.0</far>
+        </clip>
+      </camera>
+      <plugin name="hik_sim_camera_plugin" filename="libgazebo_ros_camera.so">
+        <ros>
+          <namespace>/</namespace>
+          <remapping>hik_sim_camera/image_raw:=/image_raw</remapping>
+          <remapping>hik_sim_camera/camera_info:=/camera_info</remapping>
+        </ros>
+        <camera_name>hik_sim_camera</camera_name>
+        <frame_name>sim_camera_optical_frame</frame_name>
+        <hack_baseline>0.0</hack_baseline>
+      </plugin>
+    </sensor>
+  </gazebo>
+
+  <ros2_control name="GazeboSystem" type="system">
+    <hardware>
+      <plugin>gazebo_ros2_control/GazeboSystem</plugin>
+    </hardware>
+    <joint name="gimbal_yaw_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+      <state_interface name="velocity"/>
+    </joint>
+    <joint name="gimbal_pitch_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"><param name="initial_value">0.0</param></state_interface>
+      <state_interface name="velocity"/>
+    </joint>
+  </ros2_control>
+
+  <gazebo>
+    <plugin filename="libgazebo_ros2_control.so" name="gazebo_ros2_control">
+      <parameters>$(arg controllers_yaml)</parameters>
+    </plugin>
+  </gazebo>
+
+</robot>

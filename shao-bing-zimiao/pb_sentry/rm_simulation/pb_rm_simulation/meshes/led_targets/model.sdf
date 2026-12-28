@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <model name="led_targets">
+    <static>true</static>
+    <link name="panel">
+      <visual name="visual">
+        <geometry><mesh><uri>model://led_targets/meshes/led_panel_blue_3.dae</uri></mesh></geometry>
+      </visual>
+    </link>
+  </model>
+</sdf>

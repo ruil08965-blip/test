@@ -19,6 +19,9 @@
 #include "armor_solver/armor_solver_node.hpp"
 
 // std
+#include <angles/angles.h>
+
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -43,6 +46,7 @@ ArmorSolverNode::ArmorSolverNode(const rclcpp::NodeOptions & options)
   double max_match_distance = this->declare_parameter("tracker.max_match_distance", 0.2);
   double max_match_yaw_diff = this->declare_parameter("tracker.max_match_yaw_diff", 1.0);
   tracker_ = std::make_unique<Tracker>(max_match_distance, max_match_yaw_diff);
+  tracker_->imm_enabled = this->declare_parameter("tracker.imm_enabled", true);
   tracker_->tracking_thres = this->declare_parameter("tracker.tracking_thres", 5);
   lost_time_thres_ = this->declare_parameter("tracker.lost_time_thres", 0.3);
   hold_on_temp_lost_ = this->declare_parameter("tracker.hold_on_temp_lost", false);
@@ -52,6 +56,12 @@ ArmorSolverNode::ArmorSolverNode(const rclcpp::NodeOptions & options)
   tracker_->max_prediction_gap = declare_parameter("tracker.max_prediction_gap", 0.25);
   tracker_->nis_gate_enabled = declare_parameter("tracker.nis_gate_enabled", false);
   tracker_->nis_threshold = declare_parameter("tracker.nis_threshold", 13.28);
+  tracker_->adaptive_nis_maneuver = declare_parameter("tracker.adaptive_nis_maneuver", true);
+  tracker_->maneuver_nis_streak_thres =
+    static_cast<int>(declare_parameter<int64_t>("tracker.maneuver_nis_streak_thres", 2));
+  tracker_->maneuver_vel_cov_scale = declare_parameter("tracker.maneuver_vel_cov_scale", 16.0);
+  tracker_->maneuver_fire_suppress_frames =
+    static_cast<int>(declare_parameter<int64_t>("tracker.maneuver_fire_suppress_frames", 2));
   tracker_->armor_jump_guard = declare_parameter("tracker.armor_jump_guard", true);
   tracker_->max_armor_jump_yaw = declare_parameter("tracker.max_armor_jump_yaw", 2.8274);
   tracker_->max_linear_velocity = declare_parameter("tracker.max_linear_velocity", 6.0);
@@ -99,26 +109,73 @@ ArmorSolverNode::ArmorSolverNode(const rclcpp::NodeOptions & options)
   r_z_ = declare_parameter("ekf.r_z", 0.05);
   r_yaw_ = declare_parameter("ekf.r_yaw", 0.02);
   r_pos_min_ = declare_parameter("ekf.r_pos_min", 2e-4);
-  // 按三维目标距离缩放并设置物理地板方差，杜绝目标过 y≈0 或 z≈0 时方差塌缩到 1e-9 导致速度爆炸与 180° 甩头。
+  anisotropic_r_ = declare_parameter("ekf.anisotropic_r", false);
+  r_lateral_ = declare_parameter("ekf.r_lateral", 1.6e-4);
+  r_radial_ = declare_parameter("ekf.r_radial", 1.2e-3);
+  // 沿视线方位角旋转的各向异性观测协方差：横向切向低噪声以加快横移速度收敛，径向深度方差随距离二次增长以抑制 PnP 测距抖动。
   auto u_r = [this](const Eigen::Matrix<double, Z_N, 1> & z) {
     const double dist = std::max(0.5, z.head<3>().norm());
     Eigen::Matrix<double, Z_N, Z_N> r = Eigen::Matrix<double, Z_N, Z_N>::Zero();
-    r(0, 0) = std::max(r_pos_min_, r_x_ * dist);
-    r(1, 1) = std::max(r_pos_min_, r_y_ * dist);
-    r(2, 2) = std::max(r_pos_min_, r_z_ * dist);
+    if (anisotropic_r_) {
+      const double var_lat = std::max(r_pos_min_, r_lateral_ * dist);
+      const double var_rad = std::clamp(r_radial_ * dist * dist, var_lat, 2.5 * var_lat);
+      const double xy_norm2 = z(0) * z(0) + z(1) * z(1);
+      if (xy_norm2 > 1e-6) {
+        const double inv_xy = 1.0 / std::sqrt(xy_norm2);
+        const double c = z(0) * inv_xy;
+        const double s = z(1) * inv_xy;
+        r(0, 0) = c * c * var_rad + s * s * var_lat;
+        r(1, 1) = s * s * var_rad + c * c * var_lat;
+        r(0, 1) = r(1, 0) = c * s * (var_rad - var_lat);
+      } else {
+        r(0, 0) = var_rad;
+        r(1, 1) = var_lat;
+      }
+      r(2, 2) = std::max(r_pos_min_, r_z_ * dist);
+    } else {
+      r(0, 0) = std::max(r_pos_min_, r_x_ * dist);
+      r(1, 1) = std::max(r_pos_min_, r_y_ * dist);
+      r(2, 2) = std::max(r_pos_min_, r_z_ * dist);
+    }
     r(3, 3) = r_yaw_;
     return r;
   };
   for (const double noise : {s2qx_, s2qy_, s2qz_, s2qyaw_, s2qr_, s2qd_zc_})
     if (!std::isfinite(noise) || noise < 0)
       throw std::invalid_argument("Process noise must be finite and nonnegative");
-  for (const double noise : {r_x_, r_y_, r_z_, r_yaw_, r_pos_min_})
+  for (const double noise : {r_x_, r_y_, r_z_, r_yaw_, r_pos_min_, r_lateral_, r_radial_})
     if (!std::isfinite(noise) || noise <= 0)
       throw std::invalid_argument("Measurement noise must be finite and positive");
-  // P - error estimate covariance matrix
-  Eigen::DiagonalMatrix<double, X_N> p0;
-  p0.setIdentity();
+  // P - 物理先验初始协方差矩阵（严禁使用全 1.0 单位阵，否则初锁第 2 帧半径 r 与中心 xc/yc 欠定耦合会瞬间弹飞 1m）
+  Eigen::Matrix<double, X_N, X_N> p0 = Eigen::Matrix<double, X_N, X_N>::Zero();
+  p0(0, 0) = 0.01;    // xc (sigma = 0.10 m)
+  p0(1, 1) = 0.25;    // vx (sigma = 0.50 m/s)
+  p0(2, 2) = 0.01;    // yc (sigma = 0.10 m)
+  p0(3, 3) = 0.25;    // vy (sigma = 0.50 m/s)
+  p0(4, 4) = 0.005;   // zc (sigma = 0.07 m)
+  p0(5, 5) = 0.04;    // vz (sigma = 0.20 m/s)
+  p0(6, 6) = 0.04;    // yaw (sigma = 0.20 rad ~ 11.5 deg)
+  p0(7, 7) = 4.00;    // v_yaw (sigma = 2.0 rad/s, 加快首板旋转角速度收敛)
+  p0(8, 8) = 0.0016;  // r (sigma = 0.04 m around 0.26 m)
+  p0(9, 9) = 0.0016;  // d_zc (sigma = 0.04 m)
   tracker_->ekf = std::make_unique<RobotStateEKF>(f, h, u_q, u_r, p0);
+
+  auto u_plate_q = [this]() {
+    return plateProcessNoise(tracker_->prediction_dt(), s2qx_, s2qy_, s2qz_);
+  };
+  auto u_plate_r = [u_r](const Eigen::Matrix<double, PZ_N, 1> & z3) {
+    Eigen::Matrix<double, Z_N, 1> z4;
+    z4 << z3(0), z3(1), z3(2), 0.0;
+    return u_r(z4).topLeftCorner<PZ_N, PZ_N>().eval();
+  };
+  Eigen::Matrix<double, PX_N, PX_N> p0_plate = Eigen::Matrix<double, PX_N, PX_N>::Zero();
+  p0_plate(0, 0) = 0.01;
+  p0_plate(1, 1) = 0.25;
+  p0_plate(2, 2) = 0.01;
+  p0_plate(3, 3) = 0.25;
+  p0_plate(4, 4) = 0.005;
+  p0_plate(5, 5) = 0.04;
+  tracker_->initImmFilters(u_q, u_r, p0, u_plate_q, u_plate_r, p0_plate);
 
   // Subscriber with tf2 message_filter
   // tf2 relevant
@@ -247,6 +304,8 @@ void ArmorSolverNode::timerCallback()
       lost_time_thres_) {
     armor_target_.tracking = false;
     target_is_temp_lost_ = false;
+    target_is_maneuvering_ = false;
+    last_accepted_armor_stamp_ = -1.0;
     solver_->set_interrupted();
     target_pub_->publish(armor_target_);
     publishGimbalControl(false);
@@ -331,8 +390,8 @@ void ArmorSolverNode::publishGimbalControl(bool from_measurement)
         solver_->set_interrupted();
       } else {
         control_msg = solver_->solve(armor_target_, this->now(), tf2_buffer_);
-        // TEMP_LOST 纯预测滑行期绝不盲目开火，并同步复位解算器开火滞回记忆。
-        if (target_is_temp_lost_) {
+        // TEMP_LOST 纯预测滑行期或靶车折返瞬态(速度正在反转的 1~2 帧)绝不盲射，并同步复位开火滞回记忆。
+        if (target_is_temp_lost_ || target_is_maneuvering_) {
           control_msg.fire_advice = false;
           solver_->resetFireAdvice();
         }
@@ -438,6 +497,17 @@ void ArmorSolverNode::armorsCallback(const rm_interfaces::msg::Armors::SharedPtr
 {
   using Diagnostic = rm_interfaces::msg::TrackerDiagnostics;
   if (solver_ == nullptr) solver_ = std::make_unique<Solver>(weak_from_this());
+  const double msg_stamp =
+    static_cast<double>(armors_msg->header.stamp.sec) + armors_msg->header.stamp.nanosec * 1e-9;
+  if (
+    tracker_->tracker_state != Tracker::LOST && last_accepted_armor_stamp_ > 0.0 &&
+    std::isfinite(msg_stamp) && msg_stamp > 0.0) {
+    const double delta = msg_stamp - last_accepted_armor_stamp_;
+    if (delta <= 0.0 && delta > -tracker_->max_prediction_gap) {
+      // tf2_ros::MessageFilter 队列偶发晚于新帧释放旧帧：直接忽略过期帧，防止 Tracker::update 误触发 INVALID_TIME 清零速度。
+      return;
+    }
+  }
   Diagnostic input;
   input.header = armors_msg->header;
   input.input_armors = armors_msg->armors.size();
@@ -507,7 +577,7 @@ void ArmorSolverNode::armorsCallback(const rm_interfaces::msg::Armors::SharedPtr
   diagnostic.rejected_invalid = input.rejected_invalid;
   if (diagnostic.reason == Diagnostic::NO_INPUT && input.input_armors > 0 && !input.valid_armors)
     diagnostic.reason = Diagnostic::INPUT_FILTERED;
-  if (diagnostic.measurement_matched) {
+  if (diagnostic.measurement_matched || diagnostic.reason == Diagnostic::ARMOR_JUMP) {
     last_match_wall_ = std::chrono::steady_clock::now();
     rm_interfaces::msg::Measurement measure;
     measure.x = tracker_->measurement(0);
@@ -516,12 +586,19 @@ void ArmorSolverNode::armorsCallback(const rm_interfaces::msg::Armors::SharedPtr
     measure.yaw = tracker_->measurement(3);
     measure_pub_->publish(measure);
   }
+  if (tracker_->tracker_state != Tracker::LOST && std::isfinite(msg_stamp) && msg_stamp > 0.0) {
+    last_accepted_armor_stamp_ = msg_stamp;
+  } else {
+    last_accepted_armor_stamp_ = -1.0;
+  }
   rm_interfaces::msg::Target target;
   target.header.stamp = armors_msg->header.stamp;
   target.header.frame_id = target_frame_;
   target.tracking =
     tracker_->tracker_state == Tracker::TRACKING || tracker_->tracker_state == Tracker::TEMP_LOST;
   target_is_temp_lost_ = tracker_->tracker_state == Tracker::TEMP_LOST;
+  target_is_maneuvering_ =
+    tracker_->is_maneuvering() || diagnostic.reason == Diagnostic::INNOVATION_GATE;
   if (target.tracking) {
     const auto & state = tracker_->target_state;
     target.id = tracker_->tracked_id;

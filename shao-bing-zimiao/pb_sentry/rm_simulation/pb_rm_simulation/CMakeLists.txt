@@ -20,6 +20,7 @@ endif()
 find_package(ament_cmake_auto REQUIRED)
 ament_auto_find_build_dependencies()
 add_subdirectory(meshes/obstacles/obstacle_plugin)
+add_subdirectory(plugins/ballistics_visual)
 ament_environment_hooks("${CMAKE_CURRENT_SOURCE_DIR}/env-hooks/gazebo.dsv.in")
 
 ###########

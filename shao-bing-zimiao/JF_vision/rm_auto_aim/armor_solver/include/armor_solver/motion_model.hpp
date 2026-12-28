@@ -29,8 +29,54 @@ enum class MotionModel {
   CONSTANT_VEL_ROT = 2    // Constant velocity and rotation velocity
 };
 
-// X_N: state dimension, Z_N: measurement dimension
+// X_N: 10-state rigid-body spin model, Z_N: 4-dim pose measurement
+// PX_N: 6-state direct 3D plate CV model (yaw-decoupled), PZ_N: 3-dim position measurement
 constexpr int X_N = 10, Z_N = 4;
+constexpr int PX_N = 6, PZ_N = 3;
+
+inline Eigen::Matrix<double, PX_N, PX_N> plateProcessNoise(double dt, double x, double y, double z)
+{
+  Eigen::Matrix<double, PX_N, PX_N> q = Eigen::Matrix<double, PX_N, PX_N>::Zero();
+  const double dt2 = dt * dt;
+  const auto block = [&](int index, double variance) {
+    q(index, index) = dt2 * dt2 * variance / 4.0;
+    q(index, index + 1) = q(index + 1, index) = dt2 * dt * variance / 2.0;
+    q(index + 1, index + 1) = dt2 * variance;
+  };
+  block(0, x);
+  block(2, y);
+  block(4, z);
+  return q;
+}
+
+struct PlatePredict
+{
+  explicit PlatePredict(double dt = 0.005) : dt(dt) {}
+
+  template <typename T>
+  void operator()(const T x0[PX_N], T x1[PX_N])
+  {
+    x1[0] = x0[0] + x0[1] * dt;
+    x1[1] = x0[1];
+    x1[2] = x0[2] + x0[3] * dt;
+    x1[3] = x0[3];
+    x1[4] = x0[4] + x0[5] * dt;
+    x1[5] = x0[5];
+  }
+
+  double dt;
+};
+
+struct PlateMeasure
+{
+  template <typename T>
+  void operator()(const T x[PX_N], T z[PZ_N])
+  {
+    z[0] = x[0];
+    z[1] = x[2];
+    z[2] = x[4];
+  }
+};
 
 inline Eigen::Matrix<double, X_N, X_N> processNoise(
   double dt, double x, double y, double z, double yaw, double radius, double height)
@@ -105,6 +151,7 @@ struct Measure
 };
 
 using RobotStateEKF = ExtendedKalmanFilter<X_N, Z_N, Predict, Measure>;
+using PlateStateKF = ExtendedKalmanFilter<PX_N, PZ_N, PlatePredict, PlateMeasure>;
 
 }  // namespace fyt::auto_aim
 #endif

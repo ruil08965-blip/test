@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <unit name="meter" meter="1"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_images>
+    <image id="led_img" name="led_img">
+      <init_from>../materials/textures/led_red_1.png</init_from>
+    </image>
+  </library_images>
+  <library_effects>
+    <effect id="led_red_1_fx">
+      <profile_COMMON>
+        <newparam sid="led_surface">
+          <surface type="2D"><init_from>led_img</init_from></surface>
+        </newparam>
+        <newparam sid="led_sampler">
+          <sampler2D><source>led_surface</source></sampler2D>
+        </newparam>
+        <technique sid="common">
+          <phong>
+            <emission>
+              <texture texture="led_sampler" texcoord="UVMap"/>
+            </emission>
+            <ambient>
+              <color>0 0 0 1</color>
+            </ambient>
+            <diffuse>
+              <texture texture="led_sampler" texcoord="UVMap"/>
+            </diffuse>
+            <specular>
+              <color>0 0 0 1</color>
+            </specular>
+            <shininess><float>1</float></shininess>
+          </phong>
+        </technique>
+      </profile_COMMON>
+    </effect>
+    <effect id="body_dark_fx">
+      <profile_COMMON>
+        <technique sid="common">
+          <lambert>
+            <emission><color>0.01 0.01 0.01 1</color></emission>
+            <ambient><color>0.06 0.06 0.07 1</color></ambient>
+            <diffuse><color>0.08 0.08 0.09 1</color></diffuse>
+          </lambert>
+        </technique>
+      </profile_COMMON>
+    </effect>
+  </library_effects>
+  <library_materials>
+    <material id="led_red_1_mat" name="led_red_1_mat">
+      <instance_effect url="#led_red_1_fx"/>
+    </material>
+    <material id="body_dark_mat" name="body_dark_mat">
+      <instance_effect url="#body_dark_fx"/>
+    </material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="panel_geom" name="panel_geom">
+      <mesh>
+        <source id="panel_pos">
+          <float_array id="panel_pos_arr" count="24">
+            0.006 -0.08 -0.08  0.006 0.08 -0.08  0.006 0.08 0.08  0.006 -0.08 0.08
+            -0.006 -0.08 -0.08 -0.006 0.08 -0.08 -0.006 0.08 0.08 -0.006 -0.08 0.08
+          </float_array>
+          <technique_common>
+            <accessor source="#panel_pos_arr" count="8" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="panel_nrm">
+          <float_array id="panel_nrm_arr" count="18">
+            1 0 0  -1 0 0  0 1 0  0 -1 0  0 0 1  0 0 -1
+          </float_array>
+          <technique_common>
+            <accessor source="#panel_nrm_arr" count="6" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="panel_uv">
+          <float_array id="panel_uv_arr" count="8">
+            0 0  1 0  1 1  0 1
+          </float_array>
+          <technique_common>
+            <accessor source="#panel_uv_arr" count="4" stride="2">
+              <param name="S" type="float"/><param name="T" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="panel_verts">
+          <input semantic="POSITION" source="#panel_pos"/>
+        </vertices>
+        <!-- Front face (+X): textured self-emissive LED panel -->
+        <triangles material="led_red_1_mat" count="2">
+          <input semantic="VERTEX" source="#panel_verts" offset="0"/>
+          <input semantic="NORMAL" source="#panel_nrm" offset="1"/>
+          <input semantic="TEXCOORD" source="#panel_uv" offset="2" set="0"/>
+          <p>0 0 0  1 0 1  2 0 2   0 0 0  2 0 2  3 0 3</p>
+        </triangles>
+        <!-- Back and 4 sides: matte dark casing -->
+        <triangles material="body_dark_mat" count="10">
+          <input semantic="VERTEX" source="#panel_verts" offset="0"/>
+          <input semantic="NORMAL" source="#panel_nrm" offset="1"/>
+          <p>
+            5 1 4 1 7 1  5 1 7 1 6 1
+            1 2 5 2 6 2  1 2 6 2 2 2
+            4 3 0 3 3 3  4 3 3 3 7 3
+            3 4 2 4 6 4  3 4 6 4 7 4
+            4 5 5 5 1 5  4 5 1 5 0 5
+          </p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="Panel" name="Panel" type="NODE">
+        <instance_geometry url="#panel_geom">
+          <bind_material>
+            <technique_common>
+              <instance_material symbol="led_red_1_mat" target="#led_red_1_mat">
+                <bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>
+              </instance_material>
+              <instance_material symbol="body_dark_mat" target="#body_dark_mat"/>
+            </technique_common>
+          </bind_material>
+        </instance_geometry>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

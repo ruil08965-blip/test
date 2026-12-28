@@ -83,11 +83,16 @@ private:
   double s2qx_, s2qy_, s2qz_, s2qyaw_, s2qr_, s2qd_zc_;
   double r_x_, r_y_, r_z_, r_yaw_;
   double r_pos_min_{2e-4};
+  bool anisotropic_r_{false};
+  double r_lateral_{1.6e-4};
+  double r_radial_{1.2e-3};
   double min_armor_distance_{0.25};
   double max_armor_distance_{10.0};
   double lost_time_thres_;
   bool hold_on_temp_lost_{false};
   bool target_is_temp_lost_{false};
+  bool target_is_maneuvering_{false};
+  double last_accepted_armor_stamp_{-1.0};
   std::unique_ptr<Tracker> tracker_;
 
   // Armor Solver

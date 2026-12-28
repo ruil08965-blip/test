@@ -60,6 +60,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_nis_gate ${PROJECT_NAME})
   ament_add_gtest(test_solver_wrap test/test_solver_wrap.cpp TIMEOUT 60)
   target_link_libraries(test_solver_wrap ${PROJECT_NAME})
+  ament_add_gtest(test_stage1_4m_optimizations test/test_stage1_4m_optimizations.cpp TIMEOUT 60)
+  target_link_libraries(test_stage1_4m_optimizations ${PROJECT_NAME})
 
 endif()
 

@@ -35,7 +35,7 @@ bool TrajectoryCompensator::compensate(const Eigen::Vector3d &target_position,
     }
     impact_height = calculateTrajectory(distance, angle);
     dh = target_height - impact_height;
-    if (std::abs(dh) < 0.01) {
+    if (std::abs(dh) < 0.001) {
       break;
     }
     iterative_height += dh;

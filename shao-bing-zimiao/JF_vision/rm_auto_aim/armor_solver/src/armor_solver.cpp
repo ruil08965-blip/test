@@ -50,8 +50,16 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
     fire_hysteresis_scale_ = 1.0;
   }
   max_tracking_v_yaw_ = node->declare_parameter("solver.max_tracking_v_yaw", 6.0);
+  center_exit_scale_ = node->declare_parameter("solver.center_exit_scale", 0.78);
   prediction_delay_ = node->declare_parameter("solver.prediction_delay", 0.0);
+  first_shot_delay_ = node->declare_parameter("solver.first_shot_delay", -1.0);
   controller_delay_ = node->declare_parameter("solver.controller_delay", 0.0);
+  muzzle_offset_ = node->declare_parameter("solver.muzzle_offset", 0.0);
+  if (!std::isfinite(muzzle_offset_) || muzzle_offset_ < 0.0 || muzzle_offset_ > 0.6) {
+    muzzle_offset_ = 0.0;
+  }
+  oblique_fire_shrink_ = node->declare_parameter("solver.oblique_fire_shrink", true);
+  gimbal_lookahead_enabled_ = node->declare_parameter("solver.gimbal_lookahead_enabled", true);
   side_angle_ = node->declare_parameter("solver.side_angle", 15.0);
   min_switching_v_yaw_ = node->declare_parameter("solver.min_switching_v_yaw", 1.0);
   max_stamp_age_ = node->declare_parameter("solver.max_stamp_age", 0.35);
@@ -62,6 +70,10 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
   max_acquire_yaw_step_deg_ = node->declare_parameter("solver.max_acquire_yaw_step_deg", 90.0);
   max_yaw_rate_deg_s_ = node->declare_parameter("solver.max_yaw_rate_deg_s", 540.0);
   max_pitch_rate_deg_s_ = node->declare_parameter("solver.max_pitch_rate_deg_s", 360.0);
+  max_controller_lead_deg_ = node->declare_parameter("solver.max_controller_lead_deg", 12.0);
+  if (!std::isfinite(max_controller_lead_deg_) || max_controller_lead_deg_ <= 0.0) {
+    max_controller_lead_deg_ = 12.0;
+  }
   yaw_limit_enabled_ = node->declare_parameter("solver.yaw_limit_enabled", false);
   min_yaw_deg_ = node->declare_parameter("solver.min_yaw_deg", -45.0);
   max_yaw_deg_ = node->declare_parameter("solver.max_yaw_deg", 45.0);
@@ -81,7 +93,9 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
   trajectory_compensator_->velocity = node->declare_parameter("solver.bullet_speed", 20.0);
   trajectory_compensator_->gravity = node->declare_parameter("solver.gravity", 9.8);
   trajectory_compensator_->resistance = node->declare_parameter("solver.resistance", 0.001);
-  alpha = node->declare_parameter("filter.alpha", 0.1);
+  alpha = static_cast<float>(node->declare_parameter("filter.alpha", 0.1));
+  max_alpha_ = static_cast<float>(node->declare_parameter("filter.max_alpha", 0.92));
+  dynamic_filter_enabled_ = node->declare_parameter("filter.dynamic_alpha_enabled", true);
   manual_compensator_ = std::make_unique<ManualCompensator>();
   low_pass_filter = std::make_unique<LowPassFilter>(alpha);
   auto angle_offset = node->declare_parameter("solver.angle_offset", std::vector<std::string>{});
@@ -141,6 +155,16 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
       max_yaw_deg_ = next_max_yaw_deg;
 
       for (const auto & p : params) {
+        if (p.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+          const auto & bname = p.get_name();
+          if (bname == "solver.oblique_fire_shrink")
+            oblique_fire_shrink_ = p.as_bool();
+          else if (bname == "solver.gimbal_lookahead_enabled")
+            gimbal_lookahead_enabled_ = p.as_bool();
+          else if (bname == "filter.dynamic_alpha_enabled")
+            dynamic_filter_enabled_ = p.as_bool();
+          continue;
+        }
         if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) continue;
         const double v = p.as_double();
         const auto & name = p.get_name();
@@ -154,10 +178,22 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
           fire_hysteresis_scale_ = v;
         else if (name == "solver.max_tracking_v_yaw")
           max_tracking_v_yaw_ = v;
+        else if (name == "solver.center_exit_scale" && v >= 0.3 && v <= 1.0)
+          center_exit_scale_ = v;
         else if (name == "solver.prediction_delay")
           prediction_delay_ = v;
+        else if (name == "solver.first_shot_delay")
+          first_shot_delay_ = v;
         else if (name == "solver.controller_delay")
           controller_delay_ = v;
+        else if (name == "solver.muzzle_offset" && v >= 0.0 && v <= 0.6)
+          muzzle_offset_ = v;
+        else if (name == "solver.max_controller_lead_deg" && v > 0.0 && v <= 45.0)
+          max_controller_lead_deg_ = v;
+        else if (name == "filter.alpha" && v >= 0.0 && v <= 1.0)
+          alpha = static_cast<float>(v);
+        else if (name == "filter.max_alpha" && v >= 0.0 && v <= 1.0)
+          max_alpha_ = static_cast<float>(v);
         else if (name == "solver.side_angle")
           side_angle_ = v;
         else if (name == "solver.min_switching_v_yaw")
@@ -178,7 +214,7 @@ Solver::Solver(std::weak_ptr<rclcpp::Node> n) : node_(n)
 
   state = State::TRACKING_ARMOR;
   overflow_count_ = 0;
-  transfer_thresh_ = 5;
+  transfer_thresh_ = 2;
 
   node.reset();
 }
@@ -214,133 +250,352 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
     // 用云台前向轴 +X 投影提取姿态，彻底避免近 ±90° 万向节锁下 getRPY 将 yaw 翻转 180°。
     rpy_[1] = std::atan2(fwd_z, fwd_xy);
     rpy_[2] = std::atan2(fwd_y, fwd_x);
+
+    rclcpp::Time sample_time = current_time;
+    if (gimbal_tf.header.stamp.sec != 0 || gimbal_tf.header.stamp.nanosec != 0) {
+      sample_time = rclcpp::Time(gimbal_tf.header.stamp, current_time.get_clock_type());
+    }
+    if (
+      has_last_gimbal_sample_ &&
+      sample_time.get_clock_type() == last_gimbal_sample_time_.get_clock_type()) {
+      const double tf_dt = (sample_time - last_gimbal_sample_time_).seconds();
+      if (std::isfinite(tf_dt) && tf_dt >= 1e-3 && tf_dt <= 0.10) {
+        const double raw_vyaw = std::clamp(
+          angles::shortest_angular_distance(last_rpy_yaw_, rpy_[2]) / tf_dt, -12.0, 12.0);
+        const double raw_vpitch = std::clamp((rpy_[1] - last_rpy_pitch_) / tf_dt, -8.0, 8.0);
+        const double vel_alpha = 1.0 - std::exp(-tf_dt / 0.012);
+        gimbal_vel_yaw_ += vel_alpha * (raw_vyaw - gimbal_vel_yaw_);
+        gimbal_vel_pitch_ += vel_alpha * (raw_vpitch - gimbal_vel_pitch_);
+      } else if (tf_dt > 0.10 || tf_dt < -1e-4) {
+        gimbal_vel_yaw_ = 0.0;
+        gimbal_vel_pitch_ = 0.0;
+      }
+    }
+    has_last_gimbal_sample_ = true;
+    last_rpy_yaw_ = rpy_[2];
+    last_rpy_pitch_ = rpy_[1];
+    last_gimbal_sample_time_ = sample_time;
   } catch (tf2::TransformException & ex) {
     FYT_ERROR("armor_solver", "{}", ex.what());
     throw ex;
   }
 
-  // Use flying time to approximately predict the position of target (with strict bounds).
-  Eigen::Vector3d target_position(target.position.x, target.position.y, target.position.z);
-  if (!target_position.allFinite() || !std::isfinite(target.yaw) || !std::isfinite(target.v_yaw)) {
+  // Validate target state
+  const Eigen::Vector3d p0(target.position.x, target.position.y, target.position.z);
+  const Eigen::Vector3d v_raw(target.velocity.x, target.velocity.y, target.velocity.z);
+  if (
+    !p0.allFinite() || !v_raw.allFinite() || !std::isfinite(target.yaw) ||
+    !std::isfinite(target.v_yaw)) {
     throw std::runtime_error("Non-finite target state");
   }
-  double target_yaw = target.yaw;
-  double flying_time = trajectory_compensator_->getFlyingTime(target_position);
+
+  // 静止靶微抖动平滑死区 + 原地旋转假平动抑制：
+  // 1) 模态 A (radius_1 == 0 三维板面直跟)：仅对 <0.06 m/s 微抖施加死区，>=0.20 m/s 移动靶/平移哨兵零衰减全量前推；
+  // 2) 模态 B (radius_1 >= 0.18 确认旋转)：压制半径收敛期的残余小平动 (<0.30 m/s)，真实平移小陀螺 (>=0.65 m/s) 全量保留。
+  const bool direct_plate_mode =
+    (target.radius_1 < 1e-3 && std::abs(target.v_yaw) <= max_tracking_v_yaw_);
+  const double r_nom = direct_plate_mode ? 0.0 : std::clamp(target.radius_1, 0.15, 0.35);
+  const double v_xy_norm = v_raw.head<2>().norm();
+  const double v_kin = v_xy_norm + r_nom * std::abs(target.v_yaw);
+  const double u_kin = direct_plate_mode ? std::clamp((v_xy_norm - 0.06) / 0.14, 0.0, 1.0)
+                                         : std::clamp((v_kin - 0.08) / 0.16, 0.0, 1.0);
+  const double motion_scale = u_kin * u_kin * (3.0 - 2.0 * u_kin);
+
+  double linear_scale = motion_scale;
+  if (!direct_plate_mode && std::abs(target.v_yaw) > 1.8) {
+    const double u_lin = std::clamp((v_xy_norm - 0.30) / 0.35, 0.0, 1.0);
+    linear_scale *= u_lin * u_lin * (3.0 - 2.0 * u_lin);
+  }
+  const Eigen::Vector3d v_target(
+    v_raw.x() * linear_scale, v_raw.y() * linear_scale, v_raw.z() * motion_scale);
+  const double eff_v_yaw = target.v_yaw * motion_scale;
+
+  // 1. 首发 / 连发发弹通道延迟平滑状态机 (T_shoot)
+  const double cont_shoot_delay = std::clamp(prediction_delay_, -0.2, 0.5);
+  const double init_shoot_delay = (std::isfinite(first_shot_delay_) && first_shot_delay_ >= 0.0)
+                                    ? std::clamp(first_shot_delay_, 0.0, 0.5)
+                                    : cont_shoot_delay;
+  if (!last_fire_advice_ || !has_effective_shoot_delay_) {
+    effective_shoot_delay_ = init_shoot_delay;
+    has_effective_shoot_delay_ = true;
+  } else {
+    effective_shoot_delay_ += 0.25 * (cont_shoot_delay - effective_shoot_delay_);
+  }
+  const double shoot_delay = effective_shoot_delay_;
+
+  // 2. 基于实际选定装甲板与枪口前伸距离的 3 次飞行时间迭代，精确解算命中时刻 t_hit 状态
+  double flying_time = computeFlyingTimeFromMuzzle(p0);
   if (!std::isfinite(flying_time) || flying_time < 0.0) {
     throw std::runtime_error("Invalid flying time");
   }
   flying_time = std::clamp(flying_time, 0.0, max_flying_time_);
   const double stamp_age =
     std::clamp((current_time - rclcpp::Time(target.header.stamp)).seconds(), 0.0, max_stamp_age_);
-  const double dt = stamp_age + flying_time + std::clamp(prediction_delay_, -0.2, 0.5);
-  target_position.x() += dt * target.velocity.x;
-  target_position.y() += dt * target.velocity.y;
-  target_position.z() += dt * target.velocity.z;
-  target_yaw += dt * target.v_yaw;
 
-  // Choose the best armor to shoot
-  std::vector<Eigen::Vector3d> armor_positions = getArmorPositions(
-    target_position, target_yaw, target.radius_1, target.radius_2, target.d_zc, target.d_za,
-    target.armors_num);
-  if (armor_positions.empty()) {
-    throw std::runtime_error("No armor positions available");
+  Eigen::Vector3d hit_center = p0;
+  double hit_target_yaw = target.yaw;
+  std::vector<Eigen::Vector3d> hit_armor_positions;
+  int idx = 0;
+  Eigen::Vector3d hit_armor_position = p0;
+  for (int iter = 0; iter < 3; ++iter) {
+    const double dt_hit = std::clamp(stamp_age + shoot_delay + flying_time, -0.2, 2.0);
+    hit_center = p0 + dt_hit * v_target;
+    hit_target_yaw = target.yaw + dt_hit * eff_v_yaw;
+    hit_armor_positions = getArmorPositions(
+      hit_center, hit_target_yaw, target.radius_1, target.radius_2, target.d_zc, target.d_za,
+      target.armors_num);
+    if (hit_armor_positions.empty()) {
+      throw std::runtime_error("No armor positions available");
+    }
+    idx = direct_plate_mode
+            ? 0
+            : selectBestArmor(
+                hit_armor_positions, hit_center, hit_target_yaw, eff_v_yaw, target.armors_num);
+    hit_armor_position = hit_armor_positions.at(idx);
+    const double next_fly = computeFlyingTimeFromMuzzle(hit_armor_position);
+    if (!std::isfinite(next_fly) || next_fly < 0.0) {
+      throw std::runtime_error("Invalid flying time");
+    }
+    flying_time = std::clamp(next_fly, 0.0, max_flying_time_);
   }
-  int idx =
-    selectBestArmor(armor_positions, target_position, target_yaw, target.v_yaw, target.armors_num);
-  auto chosen_armor_position = armor_positions.at(idx);
-  if (
-    !chosen_armor_position.allFinite() || chosen_armor_position.norm() < min_aim_distance_ ||
-    chosen_armor_position.head<2>().norm() < min_xy_distance_) {
-    throw std::runtime_error("No valid armor to shoot");
-  }
-
-  // Calculate yaw, pitch, distance
-  double yaw, pitch;
-  calcYawAndPitch(chosen_armor_position, rpy_, yaw, pitch);
-  double distance = chosen_armor_position.norm();
 
   // Initialize gimbal_cmd
   rm_interfaces::msg::GimbalCmd gimbal_cmd;
   gimbal_cmd.header = target.header;
   gimbal_cmd.header.stamp = current_time;
-  gimbal_cmd.distance = distance;
   gimbal_cmd.fire_advice = false;
 
-  bool armor_angle_ok = true;
-  switch (state) {
-    case TRACKING_ARMOR: {
+  // 预测弹丸经过 T_shoot 真正离膛瞬间的物理枪口朝向
+  const double lookahead_shoot = gimbal_lookahead_enabled_ ? std::max(0.0, shoot_delay) : 0.0;
+  const double pred_gimbal_yaw =
+    angles::normalize_angle(rpy_[2] + std::clamp(gimbal_vel_yaw_ * lookahead_shoot, -0.35, 0.35));
+  const double pred_gimbal_pitch =
+    rpy_[1] + std::clamp(gimbal_vel_pitch_ * lookahead_shoot, -0.25, 0.25);
+
+  const double ctrl_dt = std::clamp(controller_delay_, -0.2, 0.5);
+  const double max_lead_rad = max_controller_lead_deg_ * M_PI / 180.0;
+
+  double cmd_yaw = 0.0;
+  double cmd_pitch = 0.0;
+  bool fire_on_hit = false;
+  double los_ang_speed = 0.0;
+
+  // 先执行单板追踪 <-> 中心锁状态机判定，使切换当拍立即进入新模式解算，避免多甩一拍旧模式角度。
+  if (direct_plate_mode) {
+    state = TRACKING_ARMOR;
+    overflow_count_ = 0;
+  } else if (state == TRACKING_ARMOR) {
+    if (target.radius_1 >= 0.15 && std::abs(target.v_yaw) > 1.35 * max_tracking_v_yaw_) {
+      state = TRACKING_CENTER;
+      overflow_count_ = 0;
+    } else {
       if (std::abs(target.v_yaw) > max_tracking_v_yaw_) {
         overflow_count_++;
       } else {
         overflow_count_ = 0;
       }
-
       if (overflow_count_ > transfer_thresh_) {
         state = TRACKING_CENTER;
         overflow_count_ = 0;
       }
+    }
+  } else {
+    const double exit_v_yaw = max_tracking_v_yaw_ * std::clamp(center_exit_scale_, 0.3, 1.0);
+    if (std::abs(target.v_yaw) < exit_v_yaw) {
+      overflow_count_++;
+    } else {
+      overflow_count_ = 0;
+    }
+    if (overflow_count_ > transfer_thresh_) {
+      state = TRACKING_ARMOR;
+      overflow_count_ = 0;
+    }
+  }
 
-      // If isOnTarget() never returns true, adjust controller_delay to force the gimbal to move
-      if (controller_delay_ != 0) {
-        const double ctrl_dt = std::clamp(controller_delay_, -0.2, 0.5);
-        target_position.x() += ctrl_dt * target.velocity.x;
-        target_position.y() += ctrl_dt * target.velocity.y;
-        target_position.z() += ctrl_dt * target.velocity.z;
-        target_yaw += ctrl_dt * target.v_yaw;
-        armor_positions = getArmorPositions(
-          target_position, target_yaw, target.radius_1, target.radius_2, target.d_zc, target.d_za,
-          target.armors_num);
-        chosen_armor_position = armor_positions.at(idx);
-        gimbal_cmd.distance = chosen_armor_position.norm();
-        if (
-          !chosen_armor_position.allFinite() || chosen_armor_position.norm() < min_aim_distance_ ||
-          chosen_armor_position.head<2>().norm() < min_xy_distance_) {
-          throw std::runtime_error("No valid armor to shoot");
-        }
-        calcYawAndPitch(chosen_armor_position, rpy_, yaw, pitch);
-      }
+  switch (state) {
+    case TRACKING_ARMOR: {
       if (
-        target.armors_num > 0 && max_fire_armor_angle_deg_ > 0.0 &&
-        max_fire_armor_angle_deg_ < 180.0) {
-        const double sight_yaw = std::atan2(chosen_armor_position.y(), chosen_armor_position.x());
+        !hit_armor_position.allFinite() || hit_armor_position.norm() < min_aim_distance_ ||
+        hit_armor_position.head<2>().norm() < min_xy_distance_) {
+        throw std::runtime_error("No valid armor to shoot");
+      }
+
+      // (A) 命中参考角 (hit_yaw, hit_pitch)：仅含 stamp_age + T_shoot + t_fly + 弹道 + angle_offset，专供火控
+      double hit_yaw_raw = 0.0, hit_pitch_raw = 0.0;
+      calcYawAndPitch(hit_armor_position, rpy_, hit_yaw_raw, hit_pitch_raw);
+      const auto angle_offset = manual_compensator_->angleHardCorrect(
+        hit_armor_position.head(2).norm(), hit_armor_position.z());
+      const double pitch_offset = angle_offset[0] * M_PI / 180.0;
+      const double yaw_offset = angle_offset[1] * M_PI / 180.0;
+      const double hit_yaw = angles::normalize_angle(hit_yaw_raw + yaw_offset);
+      const double hit_pitch = hit_pitch_raw + pitch_offset;
+      const double hit_distance = hit_armor_position.norm();
+      gimbal_cmd.distance = hit_distance;
+
+      bool armor_angle_ok = true;
+      double oblique_cos = 1.0;
+      if (target.armors_num > 0) {
+        const double sight_yaw = std::atan2(hit_armor_position.y(), hit_armor_position.x());
         const double chosen_armor_yaw =
-          target_yaw +
+          hit_target_yaw +
           static_cast<double>(idx) * (2.0 * M_PI / static_cast<double>(target.armors_num));
         const double oblique_rad =
           std::abs(angles::shortest_angular_distance(sight_yaw, chosen_armor_yaw));
-        armor_angle_ok = oblique_rad <= (max_fire_armor_angle_deg_ * M_PI / 180.0);
+        if (max_fire_armor_angle_deg_ > 0.0 && max_fire_armor_angle_deg_ < 180.0) {
+          armor_angle_ok = oblique_rad <= (max_fire_armor_angle_deg_ * M_PI / 180.0);
+        }
+        if (oblique_fire_shrink_) {
+          oblique_cos = std::clamp(std::cos(oblique_rad), 0.35, 1.0);
+        }
+      }
+
+      fire_on_hit = armor_angle_ok && isOnTarget(
+                                        pred_gimbal_yaw, pred_gimbal_pitch, hit_yaw, hit_pitch,
+                                        hit_distance, last_fire_advice_, oblique_cos);
+
+      // (B) 云台驱控角 (cmd_yaw, cmd_pitch)：在命中参考角基础上独立叠加限幅后的 controller_delay_ 伺服超前；
+      // 大角度捕获甩枪阶段(>6°)平滑衰减超前量，防止初锁未收敛速度在到位瞬间过冲摇晃。
+      cmd_yaw = hit_yaw;
+      cmd_pitch = hit_pitch;
+      const double err_to_hit = std::abs(angles::shortest_angular_distance(rpy_[2], hit_yaw));
+      const double slew_lead_scale = std::clamp(1.0 - (err_to_hit - 0.10) / 0.15, 0.0, 1.0);
+      const double eff_ctrl_dt = ctrl_dt * slew_lead_scale;
+      if (std::abs(eff_ctrl_dt) > 1e-6) {
+        const Eigen::Vector3d cmd_center = hit_center + eff_ctrl_dt * v_target;
+        const double cmd_target_yaw = hit_target_yaw + eff_ctrl_dt * eff_v_yaw;
+        const auto cmd_armors = getArmorPositions(
+          cmd_center, cmd_target_yaw, target.radius_1, target.radius_2, target.d_zc, target.d_za,
+          target.armors_num);
+        const auto & cmd_armor_pos = cmd_armors.at(idx);
+        if (
+          cmd_armor_pos.allFinite() && cmd_armor_pos.norm() >= min_aim_distance_ &&
+          cmd_armor_pos.head<2>().norm() >= min_xy_distance_) {
+          double raw_cmd_yaw = 0.0, raw_cmd_pitch = 0.0;
+          calcYawAndPitch(cmd_armor_pos, rpy_, raw_cmd_yaw, raw_cmd_pitch);
+          const double lead_yaw = std::clamp(
+            angles::shortest_angular_distance(hit_yaw, raw_cmd_yaw + yaw_offset), -max_lead_rad,
+            max_lead_rad);
+          const double lead_pitch =
+            std::clamp((raw_cmd_pitch + pitch_offset) - hit_pitch, -max_lead_rad, max_lead_rad);
+          cmd_yaw = angles::normalize_angle(hit_yaw + lead_yaw);
+          cmd_pitch = hit_pitch + lead_pitch;
+        }
+      }
+
+      // 解析计算被跟装甲板的视线角速度，驱动末端速度自适应零滞后滤波并拦截甩枪掠过瞬态盲射
+      const double plate_yaw =
+        (target.armors_num > 0)
+          ? (hit_target_yaw +
+             static_cast<double>(idx) * (2.0 * M_PI / static_cast<double>(target.armors_num)))
+          : hit_target_yaw;
+      const double r_plate =
+        (target.armors_num == 4 && (idx % 2 == 1)) ? target.radius_2 : target.radius_1;
+      const double vax = v_target.x() + r_plate * std::sin(plate_yaw) * eff_v_yaw;
+      const double vay = v_target.y() - r_plate * std::cos(plate_yaw) * eff_v_yaw;
+      const double r_xy2 = std::max(0.10, hit_armor_position.head<2>().squaredNorm());
+      const double los_yaw_vel =
+        (hit_armor_position.x() * vay - hit_armor_position.y() * vax) / r_xy2;
+      los_ang_speed = std::abs(los_yaw_vel);
+      if (std::abs(gimbal_vel_yaw_ - los_yaw_vel) > 2.4) {
+        fire_on_hit = false;
       }
       break;
     }
     case TRACKING_CENTER: {
-      if (std::abs(target.v_yaw) < max_tracking_v_yaw_) {
-        overflow_count_++;
-      } else {
-        overflow_count_ = 0;
-      }
-
-      if (overflow_count_ > transfer_thresh_) {
-        state = TRACKING_ARMOR;
-        overflow_count_ = 0;
+      // 瞄准旋转圆柱正前方装甲板交汇面（车心向枪口方向前移平均旋转半径），保证俯仰弹道下坠与实际过中装甲板严丝合缝。
+      const double center_xy = hit_center.head<2>().norm();
+      const double r_front =
+        (target.armors_num == 4 && target.radius_2 > 1e-3)
+          ? 0.5 * (std::max(0.0, target.radius_1) + std::max(0.0, target.radius_2))
+          : std::max(0.0, target.radius_1);
+      Eigen::Vector3d center_aim_pos(hit_center.x(), hit_center.y(), hit_armor_position.z());
+      if (r_front > 1e-3 && center_xy > r_front + min_xy_distance_) {
+        const double front_scale = (center_xy - r_front) / center_xy;
+        center_aim_pos.x() *= front_scale;
+        center_aim_pos.y() *= front_scale;
       }
       if (
-        !target_position.allFinite() || target_position.norm() < min_aim_distance_ ||
-        target_position.head<2>().norm() < min_xy_distance_) {
+        !center_aim_pos.allFinite() || center_aim_pos.norm() < min_aim_distance_ ||
+        center_aim_pos.head<2>().norm() < min_xy_distance_) {
         throw std::runtime_error("Invalid center target position");
       }
-      calcYawAndPitch(target_position, rpy_, yaw, pitch);
-      gimbal_cmd.distance = target_position.norm();
+
+      double hit_yaw_raw = 0.0, hit_pitch_raw = 0.0;
+      calcYawAndPitch(center_aim_pos, rpy_, hit_yaw_raw, hit_pitch_raw);
+      const auto angle_offset =
+        manual_compensator_->angleHardCorrect(center_aim_pos.head(2).norm(), center_aim_pos.z());
+      const double pitch_offset = angle_offset[0] * M_PI / 180.0;
+      const double yaw_offset = angle_offset[1] * M_PI / 180.0;
+      const double hit_yaw = angles::normalize_angle(hit_yaw_raw + yaw_offset);
+      const double hit_pitch = hit_pitch_raw + pitch_offset;
+      gimbal_cmd.distance = center_aim_pos.norm();
+
+      // 守株待兔相位火控：云台稳锁平移车心，仅在 t_hit 时刻某块预测装甲板正面转入枪口斜视有效命中窗时点射
+      for (size_t i = 0; i < hit_armor_positions.size(); ++i) {
+        const auto & ap = hit_armor_positions[i];
+        if (
+          !ap.allFinite() || ap.norm() < min_aim_distance_ ||
+          ap.head<2>().norm() < min_xy_distance_) {
+          continue;
+        }
+        double w_scale_i = 0.58;
+        if (target.armors_num > 0) {
+          const double sight_yaw_i = std::atan2(ap.y(), ap.x());
+          const double plate_yaw_i =
+            hit_target_yaw +
+            static_cast<double>(i) * (2.0 * M_PI / static_cast<double>(target.armors_num));
+          const double oblique_i =
+            std::abs(angles::shortest_angular_distance(sight_yaw_i, plate_yaw_i));
+          if (
+            max_fire_armor_angle_deg_ > 0.0 && max_fire_armor_angle_deg_ < 180.0 &&
+            oblique_i > (max_fire_armor_angle_deg_ * M_PI / 180.0)) {
+            continue;
+          }
+          if (oblique_fire_shrink_) {
+            w_scale_i *= std::clamp(std::cos(oblique_i), 0.35, 1.0);
+          }
+        }
+        double plate_yaw_raw = 0.0, plate_pitch_raw = 0.0;
+        calcYawAndPitch(ap, rpy_, plate_yaw_raw, plate_pitch_raw);
+        const double plate_hit_yaw = angles::normalize_angle(plate_yaw_raw + yaw_offset);
+        const double plate_hit_pitch = plate_pitch_raw + pitch_offset;
+        if (isOnTarget(
+              pred_gimbal_yaw, pred_gimbal_pitch, plate_hit_yaw, plate_hit_pitch, ap.norm(),
+              last_fire_advice_, w_scale_i)) {
+          fire_on_hit = true;
+          break;
+        }
+      }
+
+      cmd_yaw = hit_yaw;
+      cmd_pitch = hit_pitch;
+      const double err_to_hit = std::abs(angles::shortest_angular_distance(rpy_[2], hit_yaw));
+      const double slew_lead_scale = std::clamp(1.0 - (err_to_hit - 0.10) / 0.15, 0.0, 1.0);
+      const double eff_ctrl_dt = ctrl_dt * slew_lead_scale;
+      if (std::abs(eff_ctrl_dt) > 1e-6) {
+        const Eigen::Vector3d cmd_center_pos = center_aim_pos + eff_ctrl_dt * v_target;
+        if (
+          cmd_center_pos.allFinite() && cmd_center_pos.norm() >= min_aim_distance_ &&
+          cmd_center_pos.head<2>().norm() >= min_xy_distance_) {
+          double raw_cmd_yaw = 0.0, raw_cmd_pitch = 0.0;
+          calcYawAndPitch(cmd_center_pos, rpy_, raw_cmd_yaw, raw_cmd_pitch);
+          const double lead_yaw = std::clamp(
+            angles::shortest_angular_distance(hit_yaw, raw_cmd_yaw + yaw_offset), -max_lead_rad,
+            max_lead_rad);
+          const double lead_pitch =
+            std::clamp((raw_cmd_pitch + pitch_offset) - hit_pitch, -max_lead_rad, max_lead_rad);
+          cmd_yaw = angles::normalize_angle(hit_yaw + lead_yaw);
+          cmd_pitch = hit_pitch + lead_pitch;
+        }
+      }
+
+      const double r_xy2 = std::max(0.10, center_aim_pos.head<2>().squaredNorm());
+      los_ang_speed =
+        std::abs(center_aim_pos.x() * v_target.y() - center_aim_pos.y() * v_target.x()) / r_xy2;
       break;
     }
   }
 
-  // Compensate angle by angle_offset_map
-  auto angle_offset =
-    manual_compensator_->angleHardCorrect(target_position.head(2).norm(), target_position.z());
-  double pitch_offset = angle_offset[0] * M_PI / 180;
-  double yaw_offset = angle_offset[1] * M_PI / 180;
-  double cmd_pitch = pitch + pitch_offset;
-  double cmd_yaw = angles::normalize_angle(yaw + yaw_offset);
   // 仅拦非有限值与 85° 垂直奇点，不对正常云台俯仰行程做窄限幅。
   if (
     !std::isfinite(cmd_yaw) || !std::isfinite(cmd_pitch) ||
@@ -392,7 +647,14 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
     }
   }
 
-  low_pass_filter->update(gimbal_cmd.yaw, gimbal_cmd.pitch, cmd_dt);
+  // 静止靶(<0.18 rad/s)保持完整平滑 alpha 杜绝微抖震荡；高速移动靶按视线角速度平滑提升至 max_alpha_ 消除斜坡拖尾。
+  float step_alpha = alpha;
+  if (dynamic_filter_enabled_ && std::isfinite(los_ang_speed) && max_alpha_ > alpha) {
+    const double blend = std::clamp((los_ang_speed - 0.18) / 0.54, 0.0, 1.0);
+    step_alpha = static_cast<float>(alpha + blend * (max_alpha_ - alpha));
+  }
+  low_pass_filter->update(
+    static_cast<float>(gimbal_cmd.yaw), static_cast<float>(gimbal_cmd.pitch), cmd_dt, step_alpha);
   double filtered_yaw = low_pass_filter->getFilteredYaw();
   double filtered_pitch = low_pass_filter->getFilteredPitch();
 
@@ -435,10 +697,8 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
   last_cmd_pitch_deg_ = filtered_pitch;
   last_cmd_time_ = current_time;
 
-  // 在弹道补偿 + 人工 angle_offset 生效后判定开火建议，并联动装甲板侧角门控、滞回防抖与限幅抑制。
-  const bool can_fire =
-    armor_angle_ok && !cmd_clamped &&
-    isOnTarget(rpy_[2], rpy_[1], cmd_yaw, cmd_pitch, gimbal_cmd.distance, last_fire_advice_);
+  // 开火判定严格基于解耦后的命中参考角 fire_on_hit，绝不受 controller_delay_ 超前量污染，并联动限幅抑制。
+  const bool can_fire = fire_on_hit && !cmd_clamped;
   gimbal_cmd.fire_advice = can_fire;
   last_fire_advice_ = can_fire;
 
@@ -456,7 +716,7 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
 
 bool Solver::isOnTarget(
   const double cur_yaw, const double cur_pitch, const double target_yaw, const double target_pitch,
-  const double distance, const bool was_on_target) const noexcept
+  const double distance, const bool was_on_target, const double width_scale) const noexcept
 {
   if (!std::isfinite(distance) || distance <= 0.0) {
     return false;
@@ -466,12 +726,15 @@ bool Solver::isOnTarget(
     (was_on_target && std::isfinite(fire_hysteresis_scale_) && fire_hysteresis_scale_ > 1.0)
       ? fire_hysteresis_scale_
       : 1.0;
-  double shooting_range_yaw = std::abs(atan2((shooting_range_w_ * scale) / 2.0, distance));
+  const double w_factor = std::isfinite(width_scale) ? std::clamp(width_scale, 0.25, 1.0) : 1.0;
+  double shooting_range_yaw =
+    std::abs(atan2((shooting_range_w_ * w_factor * scale) / 2.0, distance));
   double shooting_range_pitch = std::abs(atan2((shooting_range_h_ * scale) / 2.0, distance));
-  // Limit the shooting area to 1 degree (scaled on hold) to avoid not shooting at long distance
-  const double min_angle_rad = (1.0 * scale) * M_PI / 180.0;
-  shooting_range_yaw = std::max(shooting_range_yaw, min_angle_rad);
-  shooting_range_pitch = std::max(shooting_range_pitch, min_angle_rad);
+  // Limit the shooting area to 1 degree (scaled by oblique width & hold) to avoid not shooting at long distance
+  const double min_yaw_rad = (1.0 * scale * std::clamp(w_factor, 0.35, 1.0)) * M_PI / 180.0;
+  const double min_pitch_rad = (1.0 * scale) * M_PI / 180.0;
+  shooting_range_yaw = std::max(shooting_range_yaw, min_yaw_rad);
+  shooting_range_pitch = std::max(shooting_range_pitch, min_pitch_rad);
   if (
     std::abs(angles::shortest_angular_distance(cur_yaw, target_yaw)) < shooting_range_yaw &&
     std::abs(cur_pitch - target_pitch) < shooting_range_pitch) {
@@ -531,8 +794,13 @@ int Solver::selectBestArmor(
   // Angle thresh of the armor jump
   double theta = (target_v_yaw > 0 ? side_angle_ : -side_angle_) / 180.0 * M_PI;
 
-  // Avoid the frequent switch between two armor
+  // Avoid the frequent switch between two armor:
+  // 非旋转目标且当前跟踪板位于前向可见扇区(<=68°)时严格锁定真实可见板 idx=0，
+  // 彻底杜绝固定靶/平移靶 PnP 偏航角在 ±45° 边界微抖误切虚拟侧板引发云台左右往复摇晃。
   if (std::abs(target_v_yaw) < min_switching_v_yaw_) {
+    if (std::abs(decision_angle) <= (68.0 * M_PI / 180.0)) {
+      return 0;
+    }
     theta = 0;
   }
 
@@ -548,13 +816,45 @@ int Solver::selectBestArmor(
   return selected_id;
 }
 
+double Solver::computeFlyingTimeFromMuzzle(const Eigen::Vector3d & p) const noexcept
+{
+  const double xy_dist = p.head<2>().norm();
+  if (muzzle_offset_ > 1e-4 && xy_dist > muzzle_offset_ + 0.15) {
+    const double approx_pitch = std::atan2(p.z(), xy_dist);
+    const double d_air = std::max(0.10, xy_dist - muzzle_offset_ * std::cos(approx_pitch));
+    const double z_air = p.z() - muzzle_offset_ * std::sin(approx_pitch);
+    const double scale_xy = d_air / xy_dist;
+    return trajectory_compensator_->getFlyingTime(
+      Eigen::Vector3d(p.x() * scale_xy, p.y() * scale_xy, z_air));
+  }
+  return trajectory_compensator_->getFlyingTime(p);
+}
+
 void Solver::calcYawAndPitch(
   const Eigen::Vector3d & p, const std::array<double, 3> rpy, double & yaw,
   double & pitch) const noexcept
 {
-  // Calculate yaw and pitch
+  (void)rpy;
+  const double xy_dist = p.head<2>().norm();
   yaw = atan2(p.y(), p.x());
-  pitch = atan2(p.z(), p.head(2).norm());
+  pitch = atan2(p.z(), xy_dist);
+
+  if (muzzle_offset_ > 1e-4 && xy_dist > muzzle_offset_ + 0.15) {
+    double solve_pitch = pitch;
+    for (int iter = 0; iter < 2; ++iter) {
+      const double d_air = std::max(0.10, xy_dist - muzzle_offset_ * std::cos(solve_pitch));
+      const double z_air = p.z() - muzzle_offset_ * std::sin(solve_pitch);
+      const double scale_xy = d_air / xy_dist;
+      const Eigen::Vector3d p_air(p.x() * scale_xy, p.y() * scale_xy, z_air);
+      double temp_pitch = std::atan2(z_air, d_air);
+      if (!trajectory_compensator_->compensate(p_air, temp_pitch)) {
+        return;
+      }
+      solve_pitch = temp_pitch;
+    }
+    pitch = solve_pitch;
+    return;
+  }
 
   if (double temp_pitch = pitch; trajectory_compensator_->compensate(p, temp_pitch)) {
     pitch = temp_pitch;
@@ -578,6 +878,10 @@ void Solver::set_interrupted()
   low_pass_filter->setInterrupted(1);
   has_last_cmd_ = false;
   last_fire_advice_ = false;
+  has_effective_shoot_delay_ = false;
+  has_last_gimbal_sample_ = false;
+  gimbal_vel_yaw_ = 0.0;
+  gimbal_vel_pitch_ = 0.0;
 }
 
 }  // namespace fyt::auto_aim

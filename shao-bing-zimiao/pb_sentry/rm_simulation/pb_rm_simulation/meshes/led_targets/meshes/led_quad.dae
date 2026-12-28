@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <unit name="meter" meter="1"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_geometries>
+    <geometry id="quad_geom" name="quad_geom">
+      <mesh>
+        <source id="quad_pos">
+          <float_array id="quad_pos_arr" count="12">
+            0 -0.08 -0.08  0 0.08 -0.08  0 0.08 0.08  0 -0.08 0.08
+          </float_array>
+          <technique_common>
+            <accessor source="#quad_pos_arr" count="4" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="quad_nrm">
+          <float_array id="quad_nrm_arr" count="3">1 0 0</float_array>
+          <technique_common>
+            <accessor source="#quad_nrm_arr" count="1" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="quad_uv">
+          <float_array id="quad_uv_arr" count="8">
+            0 0  1 0  1 1  0 1
+          </float_array>
+          <technique_common>
+            <accessor source="#quad_uv_arr" count="4" stride="2">
+              <param name="S" type="float"/><param name="T" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="quad_verts">
+          <input semantic="POSITION" source="#quad_pos"/>
+        </vertices>
+        <triangles count="2">
+          <input semantic="VERTEX" source="#quad_verts" offset="0"/>
+          <input semantic="NORMAL" source="#quad_nrm" offset="1"/>
+          <input semantic="TEXCOORD" source="#quad_uv" offset="2" set="0"/>
+          <p>0 0 0  1 0 1  2 0 2   0 0 0  2 0 2  3 0 3</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="Quad" name="Quad" type="NODE">
+        <instance_geometry url="#quad_geom"/>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

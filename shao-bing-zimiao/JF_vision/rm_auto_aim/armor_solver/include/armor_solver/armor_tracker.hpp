@@ -20,6 +20,7 @@
 #define ARMOR_SOLVER_TRACKER_HPP_
 
 // std
+#include <array>
 #include <memory>
 #include <string>
 // ros2
@@ -52,7 +53,16 @@ public:
 
   void update(const Armors::SharedPtr & armors_msg) noexcept;
   void reset() noexcept;
+
+  // 配置双模态解耦 + 正反双假设并行旋转滤波器 (IMM)
+  void initImmFilters(
+    const RobotStateEKF::UpdateQFunc & spin_u_q, const RobotStateEKF::UpdateRFunc & spin_u_r,
+    const RobotStateEKF::MatrixXX & spin_p0, const PlateStateKF::UpdateQFunc & plate_u_q,
+    const PlateStateKF::UpdateRFunc & plate_u_r, const PlateStateKF::MatrixXX & plate_p0) noexcept;
+
   double prediction_dt() const noexcept { return dt_; }
+  bool is_maneuvering() const noexcept { return maneuver_suppress_left_ > 0; }
+  bool is_spinning() const noexcept { return imm_enabled && spin_active_; }
   rm_interfaces::msg::TrackerDiagnostics diagnostic;
 
   enum State {
@@ -64,12 +74,18 @@ public:
 
   std::unique_ptr<RobotStateEKF> ekf;
 
+  bool imm_enabled = false;
   int tracking_thres = 5;            // Consecutive matches during initial confirmation.
   double lost_time_thres = 0.3;      // Seconds since the last successful measurement.
   double max_prediction_gap = 0.25;  // Reset after a long interruption.
   // 异常测量门控（阶段2）：默认关闭，先观察 NIS 与拒绝原因，再按实机日志开启。
   bool nis_gate_enabled = false;
   double nis_threshold = 13.28;  // 4 维测量 chi-square 99% 起点，按实际日志校准。
+  // 折返/急变向自适应门控：单帧毛刺拒收，连续多帧物理邻近的高新息零冲激重锚定并瞬态压火。
+  bool adaptive_nis_maneuver = true;
+  int maneuver_nis_streak_thres = 2;
+  double maneuver_vel_cov_scale = 16.0;
+  int maneuver_fire_suppress_frames = 2;
   // 换板跳变需同时满足位置残差与 yaw 跳变上限，避免坏观测直写状态。
   bool armor_jump_guard = true;
   double max_armor_jump_yaw = 2.8274;  // 162 度；真实换板跳变应小于该值。
@@ -91,7 +107,22 @@ public:
   double d_zc;
 
 private:
+  struct SpinHypothesis
+  {
+    std::unique_ptr<RobotStateEKF> ekf;
+    Eigen::VectorXd state = Eigen::VectorXd::Zero(X_N);
+    double another_r = 0.26;
+    double d_za = 0.0;
+    double d_zc = 0.0;
+  };
+
   void initEKF(const Armor & a) noexcept;
+  void initImmState(const Armor & a, double stamp) noexcept;
+  void updateImm(
+    const Armors::SharedPtr & armors_msg, double stamp, double elapsed, double age) noexcept;
+  void clampSpinHypothesis(SpinHypothesis & h) const noexcept;
+  void exportPlateStateToTarget(double plate_yaw) noexcept;
+  void exportSpinHypothesisToTarget(const SpinHypothesis & h) noexcept;
 
   void handleArmorJump(const Armor & a) noexcept;
 
@@ -103,13 +134,27 @@ private:
   double max_match_yaw_diff_;
 
   int detect_count_;
+  int high_nis_streak_ = 0;
+  int maneuver_suppress_left_ = 0;
   double last_update_stamp_ = -1;
   double last_match_stamp_ = -1;
   double dt_ = 0.005;
 
   double last_yaw_;
+
+  // IMM: 模态 A (6维三维板面直跟 KF) + 模态 B (H_minus / H_plus 正反双假设并行旋转 EKF)
+  std::unique_ptr<PlateStateKF> plate_kf_;
+  Eigen::Matrix<double, PX_N, 1> plate_state_ = Eigen::Matrix<double, PX_N, 1>::Zero();
+  std::array<SpinHypothesis, 2> spin_hypos_;
+  bool spin_active_ = false;
+  int active_spin_idx_ = 0;
+  double confirmed_spin_sign_ = 0.0;
+  double last_jump_stamp_ = -1.0;
+  double last_matched_theta_abs_ = 0.0;
+  Eigen::Vector3d last_matched_plate_pos_ = Eigen::Vector3d::Zero();
+  bool has_matched_plate_pos_ = false;
 };
 
 }  // namespace fyt::auto_aim
 
-#endif  // ARMOR_SOLVER_ARMOR_TRACKER_HPP_
+#endif  // ARMOR_SOLVER_TRACKER_HPP_

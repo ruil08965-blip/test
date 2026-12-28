@@ -1,0 +1,95 @@
+material LEDTarget/blue_1
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_blue_1.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LEDTarget/blue_3
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_blue_3.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LEDTarget/blue_7
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_blue_7.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LEDTarget/red_1
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_red_1.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LEDTarget/red_3
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_red_3.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LEDTarget/red_7
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture led_red_7.png
+        filtering trilinear
+      }
+    }
+  }
+}

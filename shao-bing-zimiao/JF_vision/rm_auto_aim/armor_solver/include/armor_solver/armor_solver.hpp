@@ -72,10 +72,12 @@ private:
     const Eigen::Vector3d & p, const std::array<double, 3> rpy, double & yaw,
     double & pitch) const noexcept;
 
+  double computeFlyingTimeFromMuzzle(const Eigen::Vector3d & p) const noexcept;
+
   bool isOnTarget(
     const double cur_yaw, const double cur_pitch, const double target_yaw,
-    const double target_pitch, const double distance,
-    const bool was_on_target = false) const noexcept;
+    const double target_pitch, const double distance, const bool was_on_target = false,
+    const double width_scale = 1.0) const noexcept;
 
   std::unique_ptr<TrajectoryCompensator> trajectory_compensator_;
   std::unique_ptr<ManualCompensator> manual_compensator_;
@@ -84,14 +86,19 @@ private:
   std::array<double, 3> rpy_{0.0, 0.0, 0.0};
 
   double prediction_delay_{0.0};
+  double first_shot_delay_{-1.0};
   double controller_delay_{0.0};
+  double muzzle_offset_{0.0};
 
   double shooting_range_w_{0.135};
   double shooting_range_h_{0.135};
   double max_fire_armor_angle_deg_{60.0};
   double fire_hysteresis_scale_{1.25};
+  bool oblique_fire_shrink_{true};
+  bool gimbal_lookahead_enabled_{true};
 
   double max_tracking_v_yaw_{6.0};
+  double center_exit_scale_{0.78};
   int overflow_count_{0};
   int transfer_thresh_{5};
 
@@ -106,17 +113,29 @@ private:
   double max_acquire_yaw_step_deg_{90.0};
   double max_yaw_rate_deg_s_{540.0};
   double max_pitch_rate_deg_s_{360.0};
+  double max_controller_lead_deg_{12.0};
   bool yaw_limit_enabled_{false};
   double min_yaw_deg_{-45.0};
   double max_yaw_deg_{45.0};
 
   bool has_last_cmd_{false};
   bool last_fire_advice_{false};
+  bool has_effective_shoot_delay_{false};
+  double effective_shoot_delay_{0.0};
   double last_cmd_yaw_deg_{0.0};
   double last_cmd_pitch_deg_{0.0};
   rclcpp::Time last_cmd_time_{0, 0, RCL_ROS_TIME};
 
+  bool has_last_gimbal_sample_{false};
+  double last_rpy_yaw_{0.0};
+  double last_rpy_pitch_{0.0};
+  double gimbal_vel_yaw_{0.0};
+  double gimbal_vel_pitch_{0.0};
+  rclcpp::Time last_gimbal_sample_time_{0, 0, RCL_ROS_TIME};
+
   float alpha{0.1f};
+  float max_alpha_{0.92f};
+  bool dynamic_filter_enabled_{true};
   std::weak_ptr<rclcpp::Node> node_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
 };

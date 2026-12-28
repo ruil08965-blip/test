@@ -3,9 +3,18 @@
 
 import argparse
 from collections import deque
+import ctypes
+import json
 import math
+import os
+import sys
 import threading
 import time
+
+# In simulation HUD mode (--sim-hud), use X11/XWayland backend for the OpenCV preview
+# window so libX11 XQueryKeymap provides 0ms hardware key-release braking and W+A chords.
+if '--sim-hud' in sys.argv and os.environ.get('DISPLAY'):
+    os.environ.setdefault('GDK_BACKEND', 'x11')
 
 import cv2
 import numpy as np
@@ -14,7 +23,9 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from geometry_msgs.msg import Twist, Vector3
 from sensor_msgs.msg import CompressedImage, Image
+from std_msgs.msg import String
 
 
 class PreviewFPS:
@@ -129,6 +140,135 @@ def draw_preview_fps(preview, fps):
     return preview
 
 
+def draw_sim_hud(preview, content_box, sim_status):
+    """Overlay ballistic trajectories (yellow in flight, green hit, red miss) & impact markers."""
+    if not sim_status:
+        return preview
+    if not preview.flags.writeable:
+        preview = preview.copy()
+    cw, ch, left, top = content_box
+    pw, ph = preview.shape[1], preview.shape[0]
+    # armor_detector letterboxes 4:3 camera images inside 1280x720; recover exact active image rect
+    src_w = float(sim_status.get('cam_w', 0) or 0)
+    src_h = float(sim_status.get('cam_h', 0) or 0)
+    if src_w > 0 and src_h > 0:
+        s_fit = min(cw / src_w, ch / src_h)
+        iw = max(1, round(src_w * s_fit))
+        ih = max(1, round(src_h * s_fit))
+        left = left + (cw - iw) // 2
+        top = top + (ch - ih) // 2
+        cw, ch = iw, ih
+
+    def _to_pts(uv_list):
+        pts = []
+        for uv in uv_list:
+            px = int(round(left + uv[0] * cw))
+            py = int(round(top + uv[1] * ch))
+            pts.append([px, py])
+        return np.asarray(pts, dtype=np.int32)
+
+    # 1) Completed shot ballistic trajectories (GREEN = hit armor, RED = miss)
+    for item in sim_status.get('shot_trails_uv', ()):
+        is_hit, rem, uv_list = bool(item[0]), float(item[1]), item[2]
+        if len(uv_list) < 2:
+            continue
+        pts = _to_pts(uv_list)
+        scale = 0.35 + 0.65 * max(0.0, min(1.0, rem))
+        if is_hit:
+            col = (int(40 * scale), int(255 * scale), int(70 * scale))
+        else:
+            col = (int(20 * scale), int(30 * scale), int(255 * scale))
+        cv2.polylines(preview, [pts], False, col, 2, cv2.LINE_AA)
+
+    # 2) Active flying bullet ballistic trajectories + glowing yellow bullet heads
+    for uv_list in sim_status.get('active_trails_uv', ()):
+        if len(uv_list) >= 2:
+            pts = _to_pts(uv_list)
+            cv2.polylines(preview, [pts], False, (0, 235, 255), 2, cv2.LINE_AA)
+
+    for uv in sim_status.get('bullets_uv', ()):
+        px = int(round(left + uv[0] * cw))
+        py = int(round(top + uv[1] * ch))
+        if 0 <= px < pw and 0 <= py < ph:
+            cv2.circle(preview, (px, py), 5, (0, 240, 255), -1, cv2.LINE_AA)
+            cv2.circle(preview, (px, py), 7, (0, 150, 255), 1, cv2.LINE_AA)
+
+    # 3) Persistent impact markers (vivid GREEN bullseye = armor hit, vivid RED bullseye+X = miss)
+    impacts = sim_status.get('impacts_uv', ())
+    newest_hit_idx = -1
+    newest_miss_idx = -1
+    for i, item in enumerate(impacts):
+        if bool(item[2]):
+            newest_hit_idx = i
+        else:
+            newest_miss_idx = i
+
+    for i, item in enumerate(impacts):
+        u_n, v_n, is_hit, rem = item[0], item[1], bool(item[2]), float(item[3])
+        px = int(round(left + u_n * cw))
+        py = int(round(top + v_n * ch))
+        if not (0 <= px < pw and 0 <= py < ph):
+            continue
+        is_newest = (i == newest_hit_idx) or (i == newest_miss_idx)
+        r_out = int(round(7 + 4 * rem))
+        if is_hit:
+            # Bright GREEN bullseye: crisp crosshair on newest hit, compact dot on older hits
+            if is_newest:
+                cv2.circle(preview, (px, py), r_out, (35, 255, 55), 2, cv2.LINE_AA)
+                cv2.circle(preview, (px, py), 3, (0, 255, 130), -1, cv2.LINE_AA)
+                cv2.line(preview, (px - r_out - 4, py), (px - 4, py), (35, 255, 55), 2, cv2.LINE_AA)
+                cv2.line(preview, (px + 4, py), (px + r_out + 4, py), (35, 255, 55), 2, cv2.LINE_AA)
+                cv2.line(preview, (px, py - r_out - 4), (px, py - 4), (35, 255, 55), 2, cv2.LINE_AA)
+                cv2.line(preview, (px, py + 4), (px, py + r_out + 4), (35, 255, 55), 2, cv2.LINE_AA)
+                if len(item) >= 7:
+                    lbl = f'HIT ({item[5]:+.1f},{item[6]:+.1f})cm'
+                    lx = min(pw - 180, px + r_out + 6)
+                    ly = max(100, py - 6)
+                    cv2.putText(preview, lbl, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(preview, lbl, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (50, 255, 80), 1, cv2.LINE_AA)
+            else:
+                cv2.circle(preview, (px, py), 3, (35, 255, 55), 1, cv2.LINE_AA)
+                cv2.circle(preview, (px, py), 2, (0, 255, 130), -1, cv2.LINE_AA)
+        else:
+            # Pure vivid RED impact ring + bold X + solid red center dot
+            d = int(round(6 + 4 * rem))
+            if is_newest:
+                cv2.circle(preview, (px, py), d + 2, (15, 20, 255), 2, cv2.LINE_AA)
+                cv2.line(preview, (px - d, py - d), (px + d, py + d), (20, 25, 255), 2, cv2.LINE_AA)
+                cv2.line(preview, (px - d, py + d), (px + d, py - d), (20, 25, 255), 2, cv2.LINE_AA)
+                cv2.circle(preview, (px, py), 3, (40, 40, 255), -1, cv2.LINE_AA)
+                kind_s = str(item[4]).upper() if len(item) >= 5 else 'MISS'
+                lbl = f'MISS({kind_s})'
+                lx = min(pw - 150, px + d + 6)
+                ly = max(100, py - 6)
+                cv2.putText(preview, lbl, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 0, 0), 3, cv2.LINE_AA)
+                cv2.putText(preview, lbl, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (40, 45, 255), 1, cv2.LINE_AA)
+            else:
+                cv2.line(preview, (px - 4, py - 4), (px + 4, py + 4), (20, 25, 255), 1, cv2.LINE_AA)
+                cv2.line(preview, (px - 4, py + 4), (px + 4, py - 4), (20, 25, 255), 1, cv2.LINE_AA)
+                cv2.circle(preview, (px, py), 2, (30, 30, 255), -1, cv2.LINE_AA)
+
+    # 4) Top-left HUD bar (cleanly below detector's "Result age" line, zero overlap)
+    shots = int(sim_status.get('shots', 0))
+    hits = int(sim_status.get('hits', 0))
+    misses = int(sim_status.get('misses', max(0, shots - hits)))
+    rate = (100.0 * hits / shots) if shots > 0 else 0.0
+    aim_s = 'ON' if sim_status.get('auto_aim', True) else 'OFF'
+    fire_s = 'FIRE' if sim_status.get('firing', False) else 'IDLE'
+    mode_s = 'GYRO' if sim_status.get('spin', False) else ('FOLLOW' if sim_status.get('follow', True) else 'FREE')
+    off_s = sim_status.get('last_offset', '')
+    hud1 = f'SIM AIM:{aim_s} [{fire_s}] {mode_s}  HIT:{hits} MISS:{misses} ({rate:.0f}%)'
+    if off_s:
+        hud1 += f'  Last:{off_s}'
+    (tw, _), _ = cv2.getTextSize(hud1, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 2)
+    hud_x = max(8, left + 8)
+    cv2.rectangle(preview, (hud_x, 54), (min(pw - 8, hud_x + 14 + tw), 84), (0, 0, 0), -1)
+    color = (40, 255, 80) if sim_status.get('firing', False) else (220, 240, 255)
+    cv2.putText(preview, hud1, (hud_x + 6, 75),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.56, color, 2, cv2.LINE_AA)
+    return preview
+
+
 def fit_preview(image):
     """Fit decoded pixels inside 1280x720 without changing their aspect ratio."""
     height, width = image.shape[:2]
@@ -164,6 +304,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=10.0, help='Seconds to wait for the first image')
     parser.add_argument('--transport', choices=('auto', 'raw', 'compressed'), default='auto',
                         help='Prefer an available compressed publisher (default), or force a transport')
+    parser.add_argument('--sim-hud', action='store_true',
+                        help='Overlay Gazebo simulation bullet trajectories & impact bullseyes from /sim/status')
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('--timeout must be a positive finite number')
@@ -183,7 +325,8 @@ def main():
     subscription = None
     selection = None
     window_open = False
-    title = 'ROS image: ' + args.topic + ' (Q / Esc to close)'
+    close_hint = '(WASD/QE/1-3/B/V/G control, Esc to close)' if args.sim_hud else '(Q / Esc to close)'
+    title = 'ROS image: ' + args.topic + ' ' + close_hint
     qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
                      reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
@@ -233,6 +376,58 @@ def main():
     select_transport()
     # Forced transports also observe publisher restarts; no extra image subscription.
     discovery_timer = node.create_timer(0.1, select_transport)
+
+    sim_status_lock = threading.Lock()
+    sim_status_box = [None]
+    sim_vel_pub = None
+    sim_gim_pub = None
+    sim_ctrl_pub = None
+    sim_keys = {
+        'vx': 0.0, 'vy': 0.0, 'wz': 0.0,
+        'tvx': 0.0, 'tvy': 0.0, 'twz': 0.0,
+        'zleft': 0, 'spd': 1.2, 'ang_spd': 2.0,
+        'held': set(), 'last_at': {},
+    }
+    sim_x11 = {'lib': None, 'dpy': None, 'buf': (ctypes.c_char * 32)(), 'codes': {}}
+    if args.sim_hud:
+        def _on_sim_status(msg):
+            try:
+                data = json.loads(msg.data)
+            except Exception:
+                return
+            with sim_status_lock:
+                sim_status_box[0] = data
+        node.create_subscription(String, '/sim/status', _on_sim_status, 10)
+        sim_vel_pub = node.create_publisher(Twist, '/sim/cmd_vel_operator', 20)
+        sim_gim_pub = node.create_publisher(Vector3, '/sim/gimbal_manual_cmd', 10)
+        sim_ctrl_pub = node.create_publisher(String, '/sim/control_cmd', 10)
+        if os.environ.get('DISPLAY'):
+            try:
+                x11 = ctypes.CDLL('libX11.so.6')
+                x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                x11.XOpenDisplay.restype = ctypes.c_void_p
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+                x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+                x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
+                dpy = x11.XOpenDisplay(None)
+                if dpy:
+                    for ch_k in ('w', 'a', 's', 'd', 'q', 'e', 'b'):
+                        kc = int(x11.XKeysymToKeycode(dpy, ord(ch_k)))
+                        if kc > 0:
+                            sim_x11['codes'][ch_k] = kc
+                    sim_x11['lib'] = x11
+                    sim_x11['dpy'] = dpy
+            except Exception:
+                pass
+
+    def _sim_x11_down():
+        dpy = sim_x11['dpy']
+        if not dpy:
+            return frozenset()
+        sim_x11['lib'].XQueryKeymap(dpy, sim_x11['buf'])
+        raw = bytes(sim_x11['buf'])
+        return frozenset(k for k, kc in sim_x11['codes'].items() if raw[kc >> 3] & (1 << (kc & 7)))
     executor = SingleThreadedExecutor()
     executor.add_node(node)
 
@@ -253,6 +448,7 @@ def main():
     last_conversion_error = float('-inf')
     fps_counter = PreviewFPS()
     display_preview = None
+    display_content_box = (1280, 720, 0, 0)
     displayed_fps = 0.0
     last_fps_update = float('-inf')
     try:
@@ -277,8 +473,16 @@ def main():
                             raise ValueError('JPEG/PNG decoding produced no pixels')
                         encoding = message.format
                     else:
-                        latest = bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
                         encoding = message.encoding
+                        if encoding == 'bgr8' and message.step == message.width * 3:
+                            latest = np.frombuffer(message.data, dtype=np.uint8).reshape(
+                                (message.height, message.width, 3))
+                        elif encoding == 'rgb8' and message.step == message.width * 3:
+                            rgb = np.frombuffer(message.data, dtype=np.uint8).reshape(
+                                (message.height, message.width, 3))
+                            latest = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                        else:
+                            latest = bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
                     if latest.ndim != 3 or latest.shape[2] != 3 or not latest.size:
                         raise ValueError('Decoded image is not a nonempty BGR image')
                     preview, (width, height, left, top) = fit_preview(latest)
@@ -303,6 +507,7 @@ def main():
                             f'Displaying {endpoint[0]}: {dimensions}; '
                             'press Q / Esc or close the window to exit')
                     display_preview = preview
+                    display_content_box = (width, height, left, top)
                     fps_counter.record(time.monotonic())
                     new_display_frame = True
             if window_open:
@@ -312,9 +517,131 @@ def main():
                     displayed_fps = fps_counter.value(now)
                     last_fps_update = now
                 if new_display_frame or refresh_fps:
-                    display_preview = draw_preview_fps(display_preview, displayed_fps)
-                    cv2.imshow(title, display_preview)
-                if cv2.waitKey(1) & 0xFF in (ord('q'), ord('Q'), 27):
+                    frame_to_show = display_preview.copy() if args.sim_hud else display_preview
+                    if args.sim_hud:
+                        with sim_status_lock:
+                            cur_sim = sim_status_box[0]
+                        frame_to_show = draw_sim_hud(frame_to_show, display_content_box, cur_sim)
+                    frame_to_show = draw_preview_fps(frame_to_show, displayed_fps)
+                    cv2.imshow(title, frame_to_show)
+                key_raw = cv2.waitKey(1)
+                key = key_raw & 0xFF
+                if args.sim_hud:
+                    if key == 27:
+                        break
+                    t_now = time.monotonic()
+                    x11_down = _sim_x11_down()
+                    if key != 255:
+                        ch = chr(key).lower() if 32 <= key <= 126 else ''
+                        prev_t = sim_keys['last_at'].get(ch, 0.0)
+                        sim_keys['last_at'][ch] = t_now
+                        hold = 0.068 if (t_now - prev_t) < 0.12 else 0.12
+                        spd = sim_keys['spd']
+                        aspd = sim_keys['ang_spd']
+                        if ch in ('w', 's', 'a', 'd', 'q', 'e', 'b') and ch in x11_down:
+                            sim_keys['held'].add(ch)
+                        if ch == 'w':
+                            sim_keys['held'].discard('s')
+                            sim_keys['vx'], sim_keys['tvx'] = +spd, t_now + hold
+                        elif ch == 's':
+                            sim_keys['held'].discard('w')
+                            sim_keys['vx'], sim_keys['tvx'] = -spd, t_now + hold
+                        elif ch == 'a':
+                            sim_keys['held'].discard('d')
+                            sim_keys['vy'], sim_keys['tvy'] = +spd, t_now + hold
+                        elif ch == 'd':
+                            sim_keys['held'].discard('a')
+                            sim_keys['vy'], sim_keys['tvy'] = -spd, t_now + hold
+                        elif ch == 'q':
+                            sim_keys['held'].discard('e')
+                            sim_keys['wz'], sim_keys['twz'] = +aspd, t_now + hold
+                        elif ch == 'e':
+                            sim_keys['held'].discard('q')
+                            sim_keys['wz'], sim_keys['twz'] = -aspd, t_now + hold
+                        elif ch in (' ', 'x'):
+                            sim_keys['held'].clear()
+                            sim_keys['tvx'] = sim_keys['tvy'] = sim_keys['twz'] = 0.0
+                            sim_vel_pub.publish(Twist())
+                            sim_ctrl_pub.publish(String(data='{"stop_chassis":true}'))
+                        elif ch in ('r', '+', '='):
+                            sim_keys['spd'] = min(3.0, round(spd + 0.2, 2))
+                        elif ch in ('f', '-'):
+                            sim_keys['spd'] = max(0.2, round(spd - 0.2, 2))
+                        elif ch == 'j' or key_raw in (81, 65361):
+                            sim_gim_pub.publish(Vector3(x=1.8, y=0.0, z=0.0))
+                        elif ch == 'l' or key_raw in (83, 65363):
+                            sim_gim_pub.publish(Vector3(x=-1.8, y=0.0, z=0.0))
+                        elif ch == 'i' or key_raw in (82, 65362):
+                            sim_gim_pub.publish(Vector3(x=0.0, y=-0.9, z=0.0))
+                        elif ch == 'k' or key_raw in (84, 65364):
+                            sim_gim_pub.publish(Vector3(x=0.0, y=0.9, z=0.0))
+                        elif ch == '0':
+                            sim_ctrl_pub.publish(String(data='{"preset":"home"}'))
+                        elif ch == '1':
+                            sim_ctrl_pub.publish(String(data='{"preset":"static_3"}'))
+                        elif ch == '2':
+                            sim_ctrl_pub.publish(String(data='{"preset":"spinner_7"}'))
+                        elif ch == '3':
+                            sim_ctrl_pub.publish(String(data='{"preset":"mover_1"}'))
+                        elif ch == 'b' or key in (10, 13):
+                            sim_ctrl_pub.publish(String(data='{"manual_fire":true}'))
+                        elif ch in ('v', 'g', 'n', 'c', 't', 'h'):
+                            with sim_status_lock:
+                                cur = sim_status_box[0] or {}
+                            if ch == 'v':
+                                sim_ctrl_pub.publish(String(data=json.dumps({'auto_aim': not cur.get('auto_aim', True)})))
+                            elif ch == 'g':
+                                sim_ctrl_pub.publish(String(data=json.dumps({'auto_fire': not cur.get('auto_fire', True)})))
+                            elif ch == 'n':
+                                sim_ctrl_pub.publish(String(data=json.dumps({'scan_when_idle': not cur.get('scan', False)})))
+                            elif ch == 't':
+                                sim_ctrl_pub.publish(String(data=json.dumps({'spin': not cur.get('spin', False)})))
+                            elif ch == 'h':
+                                sim_ctrl_pub.publish(String(data=json.dumps({'follow_gimbal': not cur.get('follow', True)})))
+                            elif ch == 'c':
+                                sim_ctrl_pub.publish(String(data='{"reset_stats":true}'))
+
+                    # 0ms hardware key-release detection via XQueryKeymap + multi-key W+A chord support
+                    if sim_keys['held']:
+                        released = sim_keys['held'] - x11_down
+                        for rk in released:
+                            sim_keys['held'].discard(rk)
+                            if rk in ('w', 's'):
+                                sim_keys['tvx'] = 0.0
+                            elif rk in ('a', 'd'):
+                                sim_keys['tvy'] = 0.0
+                            elif rk in ('q', 'e'):
+                                sim_keys['twz'] = 0.0
+                        spd = sim_keys['spd']
+                        aspd = sim_keys['ang_spd']
+                        for hk in tuple(sim_keys['held']):
+                            if hk == 'w':
+                                sim_keys['vx'], sim_keys['tvx'] = +spd, t_now + 0.05
+                            elif hk == 's':
+                                sim_keys['vx'], sim_keys['tvx'] = -spd, t_now + 0.05
+                            elif hk == 'a':
+                                sim_keys['vy'], sim_keys['tvy'] = +spd, t_now + 0.05
+                            elif hk == 'd':
+                                sim_keys['vy'], sim_keys['tvy'] = -spd, t_now + 0.05
+                            elif hk == 'q':
+                                sim_keys['wz'], sim_keys['twz'] = +aspd, t_now + 0.05
+                            elif hk == 'e':
+                                sim_keys['wz'], sim_keys['twz'] = -aspd, t_now + 0.05
+                            elif hk == 'b':
+                                sim_ctrl_pub.publish(String(data='{"manual_fire":true}'))
+
+                    vx = sim_keys['vx'] if t_now < sim_keys['tvx'] else 0.0
+                    vy = sim_keys['vy'] if t_now < sim_keys['tvy'] else 0.0
+                    wz = sim_keys['wz'] if t_now < sim_keys['twz'] else 0.0
+                    if abs(vx) > 1e-4 or abs(vy) > 1e-4 or abs(wz) > 1e-4:
+                        sim_keys['zleft'] = 4
+                        tw = Twist()
+                        tw.linear.x, tw.linear.y, tw.angular.z = float(vx), float(vy), float(wz)
+                        sim_vel_pub.publish(tw)
+                    elif sim_keys['zleft'] > 0:
+                        sim_keys['zleft'] -= 1
+                        sim_vel_pub.publish(Twist())
+                elif key in (ord('q'), ord('Q'), 27):
                     break
                 if not window_is_open(title):
                     break
@@ -330,6 +657,11 @@ def main():
     finally:
         if window_open:
             cv2.destroyAllWindows()
+        if sim_x11['dpy'] and sim_x11['lib']:
+            try:
+                sim_x11['lib'].XCloseDisplay(sim_x11['dpy'])
+            except Exception:
+                pass
         if discovery_timer is not None:
             node.destroy_timer(discovery_timer)
         executor.shutdown()

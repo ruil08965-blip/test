@@ -68,12 +68,55 @@ public:
     x_pri = x0;
   }
 
+  void setStateAndCovariance(const MatrixX1 & x0, const MatrixXX & P0) noexcept
+  {
+    x_post = x0;
+    x_pri = x0;
+    P_post = P0;
+    P_pri = P0;
+  }
+
   // A new target starts with its own uncertainty, not the preceding target's.
   void reset(const MatrixX1 & x0) noexcept
   {
     setState(x0);
     P_post = P_initial;
     P_pri = P_initial;
+  }
+
+  // Reset/inflate variance of a single state dimension while zeroing its stale cross-covariances.
+  void resetStateVariance(int index, double min_variance) noexcept
+  {
+    if (index < 0 || index >= N_X || !std::isfinite(min_variance) || min_variance <= 0.0) {
+      return;
+    }
+    const double diag_val = std::max(P_post(index, index), min_variance);
+    P_post.row(index).setZero();
+    P_post.col(index).setZero();
+    P_post(index, index) = diag_val;
+    P_pri = P_post;
+  }
+
+  // Congruence-scale selected state dimensions (D * P * D + floor), preserving SPD symmetry.
+  void inflateSubspace(
+    std::initializer_list<int> indices, double scale, double floor_variance = 0.0) noexcept
+  {
+    if (!std::isfinite(scale) || scale <= 1.0) {
+      return;
+    }
+    const double s = std::sqrt(scale);
+    for (const int idx : indices) {
+      if (idx < 0 || idx >= N_X) continue;
+      P_post.row(idx) *= s;
+      P_post.col(idx) *= s;
+      if (
+        std::isfinite(floor_variance) && floor_variance > 0.0 &&
+        P_post(idx, idx) < floor_variance) {
+        P_post(idx, idx) = floor_variance;
+      }
+    }
+    P_post = 0.5 * (P_post + P_post.transpose());
+    P_pri = P_post;
   }
 
   const MatrixXX & covariance() const noexcept { return P_post; }
