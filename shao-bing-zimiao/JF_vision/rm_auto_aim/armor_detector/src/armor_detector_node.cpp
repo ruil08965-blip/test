@@ -155,13 +155,34 @@ ArmorDetectorNode::ArmorDetectorNode(const rclcpp::NodeOptions & options)
   load_geometry("geometry.digit_7", pose_options_.number_geometries.at("7"));
   pose_options_.model_number_ids =
     declare_parameter("geometry.number_ids", pose_options_.model_number_ids, pose_descriptor);
+  if (detector_->detector_mode == "light_bar") {
+    const auto & lb = detector_->light_bar_detector.params;
+    geometry_ = TargetGeometry::lightBar(lb.width_m, lb.height_m);
+    pose_options_.number_geometries.clear();
+    if (
+      std::find(
+        pose_options_.model_number_ids.begin(), pose_options_.model_number_ids.end(),
+        lb.default_number) == pose_options_.model_number_ids.end()) {
+      pose_options_.model_number_ids.push_back(lb.default_number);
+    }
+  }
   initDigitStabilization(pose_descriptor);
   initStabilization();
-  FYT_WARN(
-    "armor_detector",
-    "Experimental digit {} PnP; verify physical accuracy, 2D temporal tracking {}",
-    detector_->template_matcher ? "template" : "envelope",
-    tracking_enabled_ ? "enabled" : "disabled");
+  if (detector_->detector_mode == "light_bar") {
+    const auto & lb = detector_->light_bar_detector.params;
+    FYT_INFO(
+      "armor_detector",
+      "Light-bar PnP mode active: spacing={:.1f}mm, bar_len={:.1f}mm, pitch={:.1f}deg, BA={}, "
+      "default_id={}",
+      lb.width_m * 1000.0, lb.height_m * 1000.0, pose_options_.armor_pitch_deg,
+      use_ba_ ? "on" : "off", lb.default_number);
+  } else {
+    FYT_WARN(
+      "armor_detector",
+      "Experimental digit {} PnP; verify physical accuracy, 2D temporal tracking {}",
+      detector_->template_matcher ? "template" : "envelope",
+      tracking_enabled_ ? "enabled" : "disabled");
+  }
 
   // Armors Publisher
   armors_pub_ = this->create_publisher<rm_interfaces::msg::Armors>(
@@ -685,17 +706,87 @@ std::unique_ptr<Detector> ArmorDetectorNode::initDetector()
   auto detector =
     std::make_unique<Detector>(params, color == 0 ? EnemyColor::RED : EnemyColor::BLUE);
 
-  // Init classifier
+  rcl_interfaces::msg::ParameterDescriptor mode_descriptor;
+  mode_descriptor.read_only = true;
+  mode_descriptor.description =
+    "Detector frontend mode: led_digit or light_bar (change YAML and restart detector)";
+  detector->detector_mode =
+    declare_parameter("detector.mode", std::string("led_digit"), mode_descriptor);
+  if (detector->detector_mode != "led_digit" && detector->detector_mode != "light_bar") {
+    throw std::invalid_argument("detector.mode must be 'led_digit' or 'light_bar'");
+  }
+
+  LightBarParams lb_params;
+  lb_params.default_number =
+    declare_parameter("light_bar.default_number", lb_params.default_number, mode_descriptor);
+  lb_params.width_m = declare_parameter("light_bar.width_m", lb_params.width_m, mode_descriptor);
+  lb_params.height_m = declare_parameter("light_bar.height_m", lb_params.height_m, mode_descriptor);
+  lb_params.value_min = declare_parameter("light_bar.value_min", lb_params.value_min);
+  lb_params.color_diff_min =
+    declare_parameter("light_bar.color_diff_min", lb_params.color_diff_min);
+  lb_params.white_core_enabled =
+    declare_parameter("light_bar.white_core_enabled", lb_params.white_core_enabled);
+  lb_params.white_core_min =
+    declare_parameter("light_bar.white_core_min", lb_params.white_core_min);
+  lb_params.white_core_dilate_px =
+    declare_parameter("light_bar.white_core_dilate_px", lb_params.white_core_dilate_px);
+  lb_params.local_seed_ratio =
+    declare_parameter("light_bar.local_seed_ratio", lb_params.local_seed_ratio);
+  lb_params.local_seed_radius_px =
+    declare_parameter("light_bar.local_seed_radius_px", lb_params.local_seed_radius_px);
+  lb_params.close_kernel = declare_parameter("light_bar.close_kernel", lb_params.close_kernel);
+  lb_params.min_area_px = declare_parameter("light_bar.min_area_px", lb_params.min_area_px);
+  lb_params.min_length_px = declare_parameter("light_bar.min_length_px", lb_params.min_length_px);
+  lb_params.max_length_px = declare_parameter("light_bar.max_length_px", lb_params.max_length_px);
+  lb_params.min_width_ratio =
+    declare_parameter("light_bar.min_width_ratio", lb_params.min_width_ratio);
+  lb_params.max_width_ratio =
+    declare_parameter("light_bar.max_width_ratio", lb_params.max_width_ratio);
+  lb_params.max_tilt_deg = declare_parameter("light_bar.max_tilt_deg", lb_params.max_tilt_deg);
+  lb_params.min_solidity = declare_parameter("light_bar.min_solidity", lb_params.min_solidity);
+  lb_params.max_lights = declare_parameter("light_bar.max_lights", lb_params.max_lights);
+  lb_params.merge_broken_enabled =
+    declare_parameter("light_bar.merge_broken_enabled", lb_params.merge_broken_enabled);
+  lb_params.merge_max_angle_deg =
+    declare_parameter("light_bar.merge_max_angle_deg", lb_params.merge_max_angle_deg);
+  lb_params.merge_max_gap_ratio =
+    declare_parameter("light_bar.merge_max_gap_ratio", lb_params.merge_max_gap_ratio);
+  lb_params.merge_max_lateral_ratio =
+    declare_parameter("light_bar.merge_max_lateral_ratio", lb_params.merge_max_lateral_ratio);
+  lb_params.subpixel_corners_enabled =
+    declare_parameter("light_bar.subpixel_corners_enabled", lb_params.subpixel_corners_enabled);
+  lb_params.endpoint_gradient_min =
+    declare_parameter("light_bar.endpoint_gradient_min", lb_params.endpoint_gradient_min);
+  lb_params.min_light_length_ratio =
+    declare_parameter("light_bar.min_light_length_ratio", lb_params.min_light_length_ratio);
+  lb_params.max_angle_diff_deg =
+    declare_parameter("light_bar.max_angle_diff_deg", lb_params.max_angle_diff_deg);
+  lb_params.max_center_angle_diff_deg =
+    declare_parameter("light_bar.max_center_angle_diff_deg", lb_params.max_center_angle_diff_deg);
+  lb_params.min_aspect_ratio =
+    declare_parameter("light_bar.min_aspect_ratio", lb_params.min_aspect_ratio);
+  lb_params.max_aspect_ratio =
+    declare_parameter("light_bar.max_aspect_ratio", lb_params.max_aspect_ratio);
+  lb_params.reject_contained_light =
+    declare_parameter("light_bar.reject_contained_light", lb_params.reject_contained_light);
+  lb_params.center_check_enabled =
+    declare_parameter("light_bar.center_check_enabled", lb_params.center_check_enabled);
+  lb_params.center_min_contrast =
+    declare_parameter("light_bar.center_min_contrast", lb_params.center_min_contrast);
+  lb_params.center_min_radial_alignment = declare_parameter(
+    "light_bar.center_min_radial_alignment", lb_params.center_min_radial_alignment);
+  lb_params.validate();
+  detector->light_bar_detector = LightBarDetector(lb_params);
+
+  // Init classifier (only required in led_digit mode; declare params in both modes so shared YAML
+  // loads cleanly without undeclared-parameter warnings).
   namespace fs = std::filesystem;
   rcl_interfaces::msg::ParameterDescriptor classifier_descriptor;
   classifier_descriptor.read_only = true;
-  fs::path model_path = utils::URLResolver::getResolvedPath(declare_parameter(
-    "classifier_model", "package://armor_detector/model/lenet_led.onnx", classifier_descriptor));
-  fs::path label_path = utils::URLResolver::getResolvedPath(declare_parameter(
-    "classifier_labels", "package://armor_detector/model/label_led.txt", classifier_descriptor));
-  FYT_ASSERT_MSG(
-    fs::exists(model_path) && fs::exists(label_path), model_path.string() + " Not Found!");
-
+  const std::string model_uri = declare_parameter(
+    "classifier_model", "package://armor_detector/model/lenet_led.onnx", classifier_descriptor);
+  const std::string label_uri = declare_parameter(
+    "classifier_labels", "package://armor_detector/model/label_led.txt", classifier_descriptor);
   double threshold = this->declare_parameter("classifier_threshold", 0.75);
   if (!std::isfinite(threshold) || threshold < 0 || threshold > 1)
     throw std::invalid_argument("Classifier threshold must be in [0,1]");
@@ -705,13 +796,19 @@ std::unique_ptr<Detector> ArmorDetectorNode::initDetector()
     declare_parameter("classifier_batch_size", int64_t{3}, classifier_descriptor);
   if (candidate_batch_size < 1 || candidate_batch_size > 3)
     throw std::invalid_argument("classifier_batch_size must be in [1,3]");
-  detector->classifier = std::make_unique<NumberClassifier>(
-    model_path, label_path, threshold, ignore_classes, static_cast<size_t>(candidate_batch_size));
-  detector->classifier->deskew_enabled =
-    declare_parameter("classifier_deskew", true, classifier_descriptor);
+  const bool deskew = declare_parameter("classifier_deskew", true, classifier_descriptor);
   detector->classifier_upright_only = declare_parameter("classifier_upright_only", true);
   detector->angle_rescue_enabled =
     declare_parameter("angle_rescue.enabled", true, classifier_descriptor);
+  if (detector->detector_mode == "led_digit") {
+    fs::path model_path = utils::URLResolver::getResolvedPath(model_uri);
+    fs::path label_path = utils::URLResolver::getResolvedPath(label_uri);
+    FYT_ASSERT_MSG(
+      fs::exists(model_path) && fs::exists(label_path), model_path.string() + " Not Found!");
+    detector->classifier = std::make_unique<NumberClassifier>(
+      model_path, label_path, threshold, ignore_classes, static_cast<size_t>(candidate_batch_size));
+    detector->classifier->deskew_enabled = deskew;
+  }
 
   // Set dynamic parameter callback
   on_set_parameters_callback_handle_ = this->add_on_set_parameters_callback(
@@ -902,6 +999,10 @@ void ArmorDetectorNode::initStabilization()
     parameter("pnp_max_yaw_rate_deg_s", continuity.max_yaw_rate_deg_s);
   continuity.max_consecutive_rejections = static_cast<int>(parameter(
     "pnp_max_consecutive_rejections", static_cast<int64_t>(continuity.max_consecutive_rejections)));
+  continuity.allow_90deg_plate_switch =
+    parameter("pnp_allow_90deg_plate_switch", continuity.allow_90deg_plate_switch);
+  continuity.plate_switch_yaw_tol_deg =
+    parameter("pnp_plate_switch_yaw_tol_deg", continuity.plate_switch_yaw_tol_deg);
 
   gate.validate();
   filter.validate();
@@ -1095,7 +1196,8 @@ rcl_interfaces::msg::SetParametersResult ArmorDetectorNode::onSetParameters(
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
   auto updated = detector_->digit_params;
-  double threshold = detector_->classifier->threshold;
+  auto updated_lb = detector_->light_bar_detector.params;
+  double threshold = detector_->classifier ? detector_->classifier->threshold : 0.75;
   bool upright_only = detector_->classifier_upright_only;
   auto color = detector_->detect_color;
   bool reset_tracking = false;
@@ -1103,7 +1205,8 @@ rcl_interfaces::msg::SetParametersResult ArmorDetectorNode::onSetParameters(
     for (const auto & param : parameters) {
       const auto & name = param.get_name();
       if (
-        name.rfind("digit.", 0) == 0 || name == "detect_color" || name == "classifier_threshold" ||
+        name.rfind("digit.", 0) == 0 || name.rfind("light_bar.", 0) == 0 ||
+        name == "detect_color" || name == "classifier_threshold" ||
         name == "classifier_upright_only")
         reset_tracking = true;
       if (name == "detect_color") {
@@ -1164,13 +1267,77 @@ rcl_interfaces::msg::SetParametersResult ArmorDetectorNode::onSetParameters(
         updated.led_border_v_median_max = checkedInteger(param);
       else if (name == "digit.led_min_contrast")
         updated.led_min_contrast = checkedInteger(param);
+      else if (name == "light_bar.value_min")
+        updated_lb.value_min = checkedInteger(param);
+      else if (name == "light_bar.color_diff_min")
+        updated_lb.color_diff_min = checkedInteger(param);
+      else if (name == "light_bar.white_core_enabled")
+        updated_lb.white_core_enabled = param.as_bool();
+      else if (name == "light_bar.white_core_min")
+        updated_lb.white_core_min = checkedInteger(param);
+      else if (name == "light_bar.white_core_dilate_px")
+        updated_lb.white_core_dilate_px = checkedInteger(param);
+      else if (name == "light_bar.local_seed_ratio")
+        updated_lb.local_seed_ratio = param.as_double();
+      else if (name == "light_bar.local_seed_radius_px")
+        updated_lb.local_seed_radius_px = checkedInteger(param);
+      else if (name == "light_bar.close_kernel")
+        updated_lb.close_kernel = checkedInteger(param);
+      else if (name == "light_bar.min_area_px")
+        updated_lb.min_area_px = checkedInteger(param);
+      else if (name == "light_bar.min_length_px")
+        updated_lb.min_length_px = param.as_double();
+      else if (name == "light_bar.max_length_px")
+        updated_lb.max_length_px = param.as_double();
+      else if (name == "light_bar.min_width_ratio")
+        updated_lb.min_width_ratio = param.as_double();
+      else if (name == "light_bar.max_width_ratio")
+        updated_lb.max_width_ratio = param.as_double();
+      else if (name == "light_bar.max_tilt_deg")
+        updated_lb.max_tilt_deg = param.as_double();
+      else if (name == "light_bar.min_solidity")
+        updated_lb.min_solidity = param.as_double();
+      else if (name == "light_bar.max_lights")
+        updated_lb.max_lights = checkedInteger(param);
+      else if (name == "light_bar.merge_broken_enabled")
+        updated_lb.merge_broken_enabled = param.as_bool();
+      else if (name == "light_bar.merge_max_angle_deg")
+        updated_lb.merge_max_angle_deg = param.as_double();
+      else if (name == "light_bar.merge_max_gap_ratio")
+        updated_lb.merge_max_gap_ratio = param.as_double();
+      else if (name == "light_bar.merge_max_lateral_ratio")
+        updated_lb.merge_max_lateral_ratio = param.as_double();
+      else if (name == "light_bar.subpixel_corners_enabled")
+        updated_lb.subpixel_corners_enabled = param.as_bool();
+      else if (name == "light_bar.endpoint_gradient_min")
+        updated_lb.endpoint_gradient_min = param.as_double();
+      else if (name == "light_bar.min_light_length_ratio")
+        updated_lb.min_light_length_ratio = param.as_double();
+      else if (name == "light_bar.max_angle_diff_deg")
+        updated_lb.max_angle_diff_deg = param.as_double();
+      else if (name == "light_bar.max_center_angle_diff_deg")
+        updated_lb.max_center_angle_diff_deg = param.as_double();
+      else if (name == "light_bar.min_aspect_ratio")
+        updated_lb.min_aspect_ratio = param.as_double();
+      else if (name == "light_bar.max_aspect_ratio")
+        updated_lb.max_aspect_ratio = param.as_double();
+      else if (name == "light_bar.reject_contained_light")
+        updated_lb.reject_contained_light = param.as_bool();
+      else if (name == "light_bar.center_check_enabled")
+        updated_lb.center_check_enabled = param.as_bool();
+      else if (name == "light_bar.center_min_contrast")
+        updated_lb.center_min_contrast = checkedInteger(param);
+      else if (name == "light_bar.center_min_radial_alignment")
+        updated_lb.center_min_radial_alignment = param.as_double();
     }
     updated.validate();
+    updated_lb.validate();
     if (!std::isfinite(threshold) || threshold < 0 || threshold > 1)
       throw std::invalid_argument("Classifier threshold must be in [0,1]");
     detector_->digit_params = updated;
+    detector_->light_bar_detector.params = updated_lb;
     detector_->detect_color = color;
-    detector_->classifier->threshold = threshold;
+    if (detector_->classifier) detector_->classifier->threshold = threshold;
     detector_->classifier_upright_only = upright_only;
     if (reset_tracking) resetDigitTracking();
   } catch (const std::exception & error) {

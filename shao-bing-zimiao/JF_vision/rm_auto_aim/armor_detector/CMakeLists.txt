@@ -123,6 +123,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_preview_skipped ${PROJECT_NAME})
   ament_add_gtest(test_corner_stabilizer test/test_corner_stabilizer.cpp)
   target_link_libraries(test_corner_stabilizer ${PROJECT_NAME})
+  ament_add_gtest(test_light_bar_detector test/test_light_bar_detector.cpp)
+  target_link_libraries(test_light_bar_detector ${PROJECT_NAME})
 
 endif()
 

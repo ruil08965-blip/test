@@ -25,6 +25,10 @@ struct PoseContinuityOptions
   // 一致性校验安全阀：同一轨连续被拒且彼此位姿一致达到该帧数后，下一帧重建历史恢复跟踪
   // （消除首帧脏位姿导致的 200ms 死锁盲区）；0=关闭。
   int max_consecutive_rejections = 0;
+  // 四面靶车换板兼容：当位置跳变在合理范围内且 yaw 变化落在 90°±tol 时视为相邻板切换直接放行，
+  // 仍严格拦截 180° 翻转跳解；默认关闭以保持历史单测兼容。
+  bool allow_90deg_plate_switch = false;
+  double plate_switch_yaw_tol_deg = 25.0;
   void validate() const;
 };
 

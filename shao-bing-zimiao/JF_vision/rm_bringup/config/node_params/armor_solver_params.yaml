@@ -18,7 +18,7 @@
       r_x: 3e-4
       r_y: 4e-4
       r_z: 4e-4
-      r_yaw: 1.2e-2 # 匹配 use_ba=false 单数字四角 PnP 真实偏航噪声(~6.3°)，杜绝偏航微抖经 0.26m 力臂摇晃车心
+      r_yaw: 6e-3 # 双灯条真梯形四角 + 0°垂直约束 BA 显著压低单帧偏航噪声，加快四面靶车切板与自旋收敛
       r_pos_min: 2e-4 # 物理最小位置方差（~1.4cm 标准差），杜绝 y≈0 / z≈0 近轴零方差炸速度
 
     tracker:
@@ -48,12 +48,12 @@
       dynamic_alpha_enabled: true
 
     solver:
-      shooting_range_width: 0.118 # 开火准星横向容差等效宽度(m)：含 1.15x 滞回(±6.8cm)仍留足 160mm(±8.0cm) 装甲板安全余量，结合斜视角 cos(θ) 缩窗杜绝擦边打底盘
-      shooting_range_height: 0.135 # 开火准星纵向容差等效高度(m)
+      shooting_range_width: 0.102 # 开火准星横向容差等效宽度(m)：适配新靶板 135mm 实宽，含 1.15x 滞回(±5.86cm < ±6.75cm 金属外沿)，结合斜视角 cos(θ) 缩窗防擦边
+      shooting_range_height: 0.120 # 开火准星纵向容差等效高度(m)：适配新靶板 150mm 实高，含 1.15x 滞回(±6.9cm < ±7.5cm)
       oblique_fire_shrink: true # 装甲板转侧时按 cos(θ_oblique) 收缩横向开火有效投影宽度
       gimbal_lookahead_enabled: true # 利用 TF 云台角速度前推出膛瞬间物理枪口朝向判火
       max_fire_armor_angle_deg: 60.0 # 装甲板朝向允许开火最大侧角(度，正面120°扇区连发，转成大侧面>60°立刻停火并继续追踪)
-      fire_hysteresis_scale: 1.15 # 连发保持滞回倍率(>=1.0)：严进(1.0x=±6.6cm)稳连(1.15x=±7.6cm < ±8.0cm 板宽)
+      fire_hysteresis_scale: 1.15 # 连发保持滞回倍率(>=1.0)：严进(1.0x=±5.1cm)稳连(1.15x=±5.86cm < ±6.75cm 板宽)
       prediction_delay: 0.035 # 发射通道稳态延迟 T_shoot(s)：指令发出->拨弹->摩擦轮离膛；实弹横移靶落点偏后就加、偏前就减(ΔT=Δs/v)
       first_shot_delay: 0.050 # 停火转开火的首发起步延迟(s)，连发后平滑过渡到 prediction_delay
       controller_delay: 0.025 # 云台伺服跟踪延迟 T_gimbal(s)：仅驱动云台超前抵消机械滞后，与 isOnTarget 开火判定彻底解耦
@@ -65,7 +65,7 @@
       bullet_speed: 21.0
       compensator_type: "resistance"
       gravity: 9.8 # 实弹射击弹道重力下坠补偿 (m/s^2)
-      resistance: 0.092
+      resistance: 0.030 # 17mm 标准小弹丸物理风阻系数(1/m)，替代旧 0.092 防止 4~7m 远距抬枪偏高
       iteration_times: 20 # 补偿的迭代次数
       min_xy_distance: 0.15 # 水平面最小安全距离(m)，杜绝过天顶(x≈0,y≈0)时 atan2 瞬间翻转 180°
       max_aim_yaw_error_deg: 90.0 # 单前向相机前半球门控(度)，90°以内正常放行，拦截指向云台后方的异常解

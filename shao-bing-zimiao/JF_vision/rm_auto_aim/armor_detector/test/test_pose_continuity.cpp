@@ -220,7 +220,8 @@ TEST(PoseContinuity, ConsistencySafetyValveRecoversFromPoisonedFirstFrameAndBloc
   // Frame 0: poisoned outlier accepted as initial reference (no history).
   ASSERT_TRUE(gate.filter({makePose("3", 4.5, 0.2, 0.3, 0.0)}, 1.00).front());
 
-  // Frames 1..3: real target steadily at x=3.0m rejected while building consistent pending evidence.
+  // Frames 1..3: real target steadily at x=3.0m rejected while building consistent pending
+  // evidence.
   for (int i = 1; i <= 3; ++i) {
     EXPECT_FALSE(gate.filter({makePose("3", 3.0, 0.2, 0.3, 0.0)}, 1.00 + 0.01 * i).front());
   }
@@ -253,4 +254,32 @@ TEST(PoseContinuity, MultiTargetOneToOneMatchingPreventsHistoryCollision)
   EXPECT_TRUE(keep1[0]);
   EXPECT_TRUE(keep1[1]);
   EXPECT_EQ(gate.diagnostic().rejected, 0U);
+}
+
+TEST(PoseContinuity, FourPlate90DegSwitchAcceptedWhile180DegFlipStillRejected)
+{
+  // Legacy default (allow_90deg_plate_switch=false) rejects 90 deg jump when max_yaw_step=65 deg.
+  PoseContinuityOptions strict_opts;
+  strict_opts.max_yaw_step_deg = 65.0;
+  strict_opts.allow_90deg_plate_switch = false;
+  PoseContinuityGate strict_gate(strict_opts);
+  ASSERT_TRUE(strict_gate.filter({makePose("3", 3.0, 0.0, 0.2, 0.0)}, 1.00).front());
+  EXPECT_FALSE(strict_gate.filter({makePose("3", 3.15, 0.20, 0.2, 0.5 * kPi)}, 1.02).front());
+
+  // With 4-plate switch enabled: 90 deg ± tol adjacent switch passes immediately, 180 deg flip
+  // rejected.
+  PoseContinuityOptions plate_opts;
+  plate_opts.max_yaw_step_deg = 65.0;
+  plate_opts.max_position_step_m = 0.45;
+  plate_opts.allow_90deg_plate_switch = true;
+  plate_opts.plate_switch_yaw_tol_deg = 25.0;
+  PoseContinuityGate plate_gate(plate_opts);
+  ASSERT_TRUE(plate_gate.filter({makePose("3", 3.0, 0.0, 0.2, 0.0)}, 1.00).front());
+  EXPECT_TRUE(plate_gate.filter({makePose("3", 3.15, 0.20, 0.2, 92.0 * kDegToRad)}, 1.02).front());
+  // 180 deg flip relative to 92 deg (~ -88 deg) must still be rejected.
+  EXPECT_FALSE(
+    plate_gate.filter({makePose("3", 3.15, 0.20, 0.2, -88.0 * kDegToRad)}, 1.04).front());
+  // Excessively large position jump (1.5m) even at 90 deg yaw must still be rejected.
+  EXPECT_FALSE(
+    plate_gate.filter({makePose("3", 4.80, 0.20, 0.2, 182.0 * kDegToRad)}, 1.06).front());
 }

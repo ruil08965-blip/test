@@ -39,8 +39,10 @@ def main():
     command = [
         'ros2', 'run', 'armor_detector', 'armor_detector_node', '--ros-args',
         '--params-file', str(root / 'JF_vision/rm_bringup/config/node_params/armor_detector_params.yaml'),
-        # Keep this legacy white pose fixture explicit; the deployed LED defaults
-        # are covered by check_virtual_launch.py and the LED detector tests.
+        # Keep this legacy white pose fixture explicit; the deployed light-bar/LED defaults
+        # are covered by check_virtual_launch.py and the detector unit tests.
+        '-p', 'detector.mode:=led_digit',
+        '-p', 'use_ba:=false',
         '-p', 'digit.foreground_mode:=white',
         '-p', 'classifier_model:=package://armor_detector/model/lenet.onnx',
     ]

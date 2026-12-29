@@ -8,8 +8,8 @@ roborts_base:
 
 gimbal:
   ros__parameters:
-    # 对齐相机取流转码(~4ms) + 角点低通滤波(~14ms)的等效视觉延迟，消除快抬枪时的帧间世界高度跳变。
-    timestamp_offset: 0.018
+    # 对齐低曝光(1500us)取流转码(~2ms) + 轻量化角点滤波(~6ms)的等效视觉延迟，消除快甩头时的世界系抖动（实车甩头观靶心若顺甩偏前就加、逆偏就减）。
+    timestamp_offset: 0.008
     # 下位机 1.4 版固件：distance > 0 更新云台目标角，fire_advice == 1 且在有效期内才驱动拨弹。
     enable_control: true
     # 实车抬枪时看 ros2 topic echo /recive_angle_：pitch 变负保持 1.0，变正则改为 -1.0。

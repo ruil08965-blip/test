@@ -30,6 +30,20 @@ struct TargetGeometry
     geometry.margin_right = 0.038;
     return geometry;
   }
+  static TargetGeometry lightBar(double width_m, double height_m)
+  {
+    TargetGeometry geometry;
+    geometry.board_width = width_m;
+    geometry.board_height = height_m;
+    geometry.digit_width = width_m;
+    geometry.digit_height = height_m;
+    geometry.margin_left = 0.0;
+    geometry.margin_right = 0.0;
+    geometry.margin_top = 0.0;
+    geometry.margin_bottom = 0.0;
+    geometry.validate();
+    return geometry;
+  }
   void validate() const
   {
     for (double v : {board_width, board_height, digit_width, digit_height})

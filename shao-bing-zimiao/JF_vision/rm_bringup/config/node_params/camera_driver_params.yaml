@@ -4,5 +4,5 @@
     image_width: 1440 # Native full sensor, with the original calibration and complete field of view.
     image_height: 1080
     frame_rate: 0.0 # Disable the camera's former 60fps limiter.
-    exposure_time: 4000.0 # microseconds; 锁定 4000us 匹配 LED 靶板刷新周期，严禁调低（如 2500us 会产生扫描黑纹导致无法识别）
+    exposure_time: 1500.0 # microseconds; 灯条模式推荐 1000..2000us 低曝光：压黑金属靶白底与环境杂光，并将移动靶拖影压到 <1px（需切回旧点阵数字板时再改回 4000.0）
     gain: 2.0 # this MV-CA016-10UC reports a hardware range of 0..17.0166

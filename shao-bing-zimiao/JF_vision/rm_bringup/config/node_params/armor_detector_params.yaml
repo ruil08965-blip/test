@@ -2,9 +2,49 @@
   ros__parameters:
     debug: true  
     target_frame: odom
-    detect_color: 1 # 0: red, 1: blue
-    # 160x160mm red/blue LED digit panels; measured contour-envelope corners.
-    use_ba: false # New target mounting pitch is unmeasured; do not impose old 15-degree prior.
+    detect_color: 1 # 0: 红色灯条(与新靶照片一致), 1: 蓝色灯条；联机后下位机也可通过 set_mode 动态切换
+    detector:
+      mode: "light_bar" # "light_bar"=两侧红蓝灯条四点PnP直瞄中心(无需数字识别); "led_digit"=旧160mm自发光数字板
+    # 新四面垂直靶板(外框约135x150mm, 0°垂直安装): 开启 0° 垂直约束 BA 消除 4 点共面镜像歧义。
+    use_ba: true
+    light_bar:
+      default_number: "3" # 无分类模式下统一赋予编号 "3"，与下游 4 面靶车 IMM/NORMAL_4 完全复用
+      # ======================== 【明日实测后修改这两行】 ========================
+      # 请用游标卡尺测量新靶板实物，替换下面两个占位尺寸(单位:米)，修改后无需重编、重启自瞄即可生效：
+      width_m: 0.135  # 【占位值】左右两根灯条中心线之间的水平距离 (135mm)
+      height_m: 0.055 # 【占位值】单根灯条有效发光长度 (55mm)
+      # =========================================================================
+      value_min: 120 # 适配 1000..2000us 低曝光：选定颜色通道最小亮度
+      color_diff_min: 35 # 选定颜色通道与 max(G, 对立色) 的最小色差，滤除白底金属靶面与灰白背景
+      white_core_enabled: true # 仅回贴紧贴红/蓝光晕内的过曝白芯灯珠，绝不误收远处白色靶底
+      white_core_min: 235
+      white_core_dilate_px: 3
+      local_seed_ratio: 0.55 # 局部峰值剪枝：强力削去纸箱/胶带/白底上的弱泛光反光，不伤远距目标
+      local_seed_radius_px: 64
+      close_kernel: 3 # 奇数 1..15；轻度闭运算连接相邻 LED 灯珠间隙，避免把细灯条糊胖
+      min_area_px: 12
+      min_length_px: 6.0 # 兼容 5~8m 远距离小灯条
+      max_length_px: 600.0
+      min_width_ratio: 0.05
+      max_width_ratio: 0.65
+      max_tilt_deg: 45.0 # 相对 IMU 世界竖直向上的最大允许倾角(度)
+      min_solidity: 0.45
+      max_lights: 32
+      merge_broken_enabled: true # 同轴断裂 LED 灯珠合并
+      merge_max_angle_deg: 12.0
+      merge_max_gap_ratio: 0.65
+      merge_max_lateral_ratio: 0.85
+      subpixel_corners_enabled: true # 沿亮度加权主轴做色差梯度峰值 3 点抛物线亚像素端点精修
+      endpoint_gradient_min: 15.0
+      min_light_length_ratio: 0.50 # 左右两灯条长度比下限
+      max_angle_diff_deg: 15.0 # 左右两灯条平行度容差(度)，兼顾近距透视会聚与轻度反光
+      max_center_angle_diff_deg: 25.0 # 中心连线相对灯条法向的最大偏角(度)
+      min_aspect_ratio: 0.80 # 灯条间距/灯条均长 下限（覆盖 60° 大侧角透视缩宽）
+      max_aspect_ratio: 4.50 # 灯条间距/灯条均长 上限
+      reject_contained_light: true # 禁止一对灯条中间夹着第三根同尺度灯条（防四面靶车相邻两面跨板误配）
+      center_check_enabled: false # 低曝光(1000..2000us)黑底环境下默认关闭；若现场背景红/蓝杂灯对误锁可改 true 启用同心环径向梯度复核
+      center_min_contrast: 18
+      center_min_radial_alignment: 0.45
     timing:
       enabled: true
       interval: 2.0 # Low-rate stage summaries; no per-frame logs.
@@ -131,7 +171,7 @@
     # LEFT/RIGHT describe the model +X normal relative to the horizontal sight ray.
     # yaw_display_sign changes labels only, never the published pose quaternion.
     pose:
-      armor_pitch_deg: 15.0
+      armor_pitch_deg: 0.0 # 新四面靶板垂直安装（0°），配合 use_ba: true 消除 4 点共面镜像翻转
       outpost_pitch_deg: -15.0
       max_roll_deg: 15.0
       max_valid_roll_deg: 78.0 # 放行大滚转（±75°），仍 100% 拦死 90°~180° 倒翻解
@@ -146,7 +186,7 @@
       min_error_gap_px: 0.15
       min_relative_error_gap: 0.25
       front_threshold_deg: 5.0
-      min_edge_length_px: 6.0
+      min_edge_length_px: 4.0 # 灯条较旧数字板短，下调至 4px 兼容 6~8m 远距观测
       history_timeout: 0.2
       association_distance: 0.35
       history_max_error_increase_px: 0.15
@@ -157,12 +197,12 @@
     stabilization:
       corner_gate_enabled: true
       suspect_policy: "skip" # skip=跳过本帧测量交下游短时预测；pass=透传原始四角做 A/B 对照
-      gate_min_edge_px: 6.0
-      gate_min_area_px: 200.0 # 与 digit.min_area 对齐，避免误杀远距离窄数字 1
+      gate_min_edge_px: 4.0 # 适配远距离 55mm 灯条像素边长
+      gate_min_area_px: 40.0 # 适配远距离双灯条四角投影面积
       gate_border_tolerance_px: 4.0 # 允许带横滚角时完整目标倾斜外包矩形的虚拟角点微超画幅边
       gate_max_dt_s: 0.12 # 超过该间隔视为新轨，不做时序检查（秒）
       gate_history_timeout_s: 0.25
-      gate_max_single_corner_residual_ratio: 0.10 # 最大残差/框对角线
+      gate_max_single_corner_residual_ratio: 0.14 # 灯条端点亚像素独立精修，单点容差适度放宽至 0.14 防斜角误跳
       gate_single_corner_median_multiplier: 3.0
       gate_max_edge_change_ratio: 0.40 # 放宽移动靶缩宽/拖影边长容差，保持 skip 策略继续拦异常反光粘连
       gate_max_area_change_ratio: 0.55
@@ -171,10 +211,10 @@
       gate_ambiguity_margin: 0.10
       gate_max_consecutive_rejections: 2 # 同一目标最多连续跳过 2 帧，之后强制放行并重建历史；0=全部放行仅统计
       corner_filter_enabled: true
-      filter_tau_static_ms: 18.0 # 靶心低延迟静态平滑（配合 IMU 旋转补偿，消除旧 400ms 拖尾）
-      filter_tau_shape_static_ms: 55.0 # 形状通道（四角相对中心偏移）略强平滑，稳住 PnP 测距与姿态
-      filter_hold_px: 0.0 # 关闭硬死区避免粘滑跳变；重力四方向框已消除 minAreaRect 低频呼吸
-      filter_tau_fast_ms: 4.0
+      filter_tau_static_ms: 12.0 # 双灯条亚像素角点噪声更低，缩短静态时间常数压低延迟
+      filter_tau_shape_static_ms: 30.0 # 缩短形状通道滤波时间常数，提升小陀螺透视缩宽响应速度
+      filter_hold_px: 0.0 # 关闭硬死区避免粘滑跳变
+      filter_tau_fast_ms: 3.0
       filter_speed_low_diag_per_s: 0.12
       filter_speed_high_diag_per_s: 2.0
       filter_rot_ref_rad_s: 1.5 # 原地快速自转触发快速跟随
@@ -187,8 +227,10 @@
       preview_refine_used_corners: false # 不对绿框做预览端重新找边；绿框=实际送PnP的四角
       pnp_continuity_enabled: true
       pnp_max_dt_s: 0.20
-      pnp_max_position_step_m: 0.45 # 兼容快速大角度摆板及远距测距微抖，不误闪 CONT 灰框
+      pnp_max_position_step_m: 0.45 # 兼容四面靶车相邻板中心切板位移(~0.35m)及远距测距微抖
       pnp_max_speed_mps: 6.0
-      pnp_max_yaw_step_deg: 65.0 # 允许大幅快速偏转，仍严格拦截 90°~180° 翻转跳解
+      pnp_max_yaw_step_deg: 65.0 # 单板连续旋转允许大幅快速偏转
       pnp_max_yaw_rate_deg_s: 720.0 # 允许真实高速小陀螺
       pnp_max_consecutive_rejections: 3 # 一致性校验安全阀：3帧自身一致后重建历史，消除 200ms 死锁盲区
+      pnp_allow_90deg_plate_switch: true # 四面靶车换板兼容：允许 90°±25° 相邻板无停顿切换，仍严格拦截 180° 翻转跳解
+      pnp_plate_switch_yaw_tol_deg: 25.0

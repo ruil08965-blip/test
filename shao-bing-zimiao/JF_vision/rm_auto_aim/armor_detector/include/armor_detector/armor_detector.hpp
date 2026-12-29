@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "armor_detector/digit_template_matcher.hpp"
+#include "armor_detector/light_bar_detector.hpp"
 #include "armor_detector/number_classifier.hpp"
 #include "armor_detector/types.hpp"
 #include "rm_interfaces/msg/debug_armors.hpp"
@@ -84,7 +85,10 @@ public:
   cv::Mat getAllNumbersImage() const;
   std::vector<cv::Mat> numberImages() const;
   static void drawResults(cv::Mat & img, const std::vector<Armor> & observations);
+  // "led_digit" (legacy 160x160 emissive LED digits) or "light_bar" (two-light-bar target plates).
+  std::string detector_mode = "led_digit";
   DigitParams digit_params;
+  LightBarDetector light_bar_detector;
   EnemyColor detect_color;
   std::unique_ptr<NumberClassifier> classifier;
   std::unique_ptr<DigitTemplateMatcher> template_matcher;

@@ -59,17 +59,36 @@ def main():
         info.k = config['camera_matrix']['data']
         info.d = config['distortion_coefficients']['data']
         info.header.frame_id = 'camera_optical_frame'
-        digit = cv2.imread(str(root / 'JF_vision/rm_auto_aim/armor_detector/docs/led_3_mask.png'), cv2.IMREAD_GRAYSCALE)
-        if digit is None:
-            raise RuntimeError('Missing LED digit fixture')
-        # Uniform blue emitter for default AUTO_AIM_BLUE. Training greys are
-        # resampling weights, not physical RGB brightness measurements.
-        x0, y0, width, height = cv2.boundingRect(cv2.findNonZero(digit))
-        digit = cv2.resize(digit[y0:y0 + height, x0:x0 + width], (160, 320))
-        _, digit = cv2.threshold(digit, 100, 255, cv2.THRESH_BINARY)
+        detector_cfg = yaml.safe_load(
+            (root / 'JF_vision/rm_bringup/config/node_params/armor_detector_params.yaml').read_text()
+        )['/**']['ros__parameters']
+        detector_mode = detector_cfg.get('detector', {}).get('mode', 'led_digit')
+        detect_color = int(detector_cfg.get('detect_color', 1))
         image = np.zeros((info.height, info.width, 3), np.uint8)
-        y, x = (info.height - digit.shape[0]) // 2, (info.width - digit.shape[1]) // 2
-        image[y:y + digit.shape[0], x:x + digit.shape[1], 0] = digit
+        if detector_mode == 'light_bar':
+            # Synthesize a vertically mounted 2-light-bar plate matching detect_color (BGR channel: 0=blue, 2=red).
+            channel = 2 if detect_color == 0 else 0
+            cx, cy = info.width // 2, info.height // 2
+            half_w, half_h, bar_half_thick = 115, 48, 8
+            for bx in (cx - half_w, cx + half_w):
+                cv2.rectangle(
+                    image,
+                    (bx - bar_half_thick, cy - half_h),
+                    (bx + bar_half_thick, cy + half_h),
+                    (255 if channel == 0 else 20, 20, 255 if channel == 2 else 20),
+                    -1,
+                )
+        else:
+            digit = cv2.imread(str(root / 'JF_vision/rm_auto_aim/armor_detector/docs/led_3_mask.png'), cv2.IMREAD_GRAYSCALE)
+            if digit is None:
+                raise RuntimeError('Missing LED digit fixture')
+            # Uniform blue emitter for default AUTO_AIM_BLUE. Training greys are
+            # resampling weights, not physical RGB brightness measurements.
+            x0, y0, width, height = cv2.boundingRect(cv2.findNonZero(digit))
+            digit = cv2.resize(digit[y0:y0 + height, x0:x0 + width], (160, 320))
+            _, digit = cv2.threshold(digit, 100, 255, cv2.THRESH_BINARY)
+            y, x = (info.height - digit.shape[0]) // 2, (info.width - digit.shape[1]) // 2
+            image[y:y + digit.shape[0], x:x + digit.shape[1], 0] = digit
         bridge = CvBridge()
         info_pub = node.create_publisher(CameraInfo, '/camera_info', qos_profile_sensor_data)
         image_pub = node.create_publisher(Image, '/image_raw', qos_profile_sensor_data)

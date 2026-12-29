@@ -2,6 +2,34 @@
 
 本文件记录当前工作区的本地修改。运行步骤统一在 [read.md](read.md)，代码结构统一在 [README.md](README.md)。下面区分已经执行的检查、旧文档记录的历史结果，以及尚待复核的分析，不把上游版本发布或历史硬件测试写成本轮成果。
 
+## 2026-12-29：新增两侧红蓝灯条四点 PnP 检测模式（适配新四面垂直同心环金属靶板，与双模态 IMM / 火控解耦有机融合）
+
+- **背景与目标**：针对新四面靶车（约 `135×150 mm` 白色同心环金属靶面、两侧红/蓝发光灯条、`0°` 垂直安装、无需数字分类、直接瞄准两灯条中心点），在不破坏原有 `led_digit` 数字板兼容路径及 `fdfb3d68` 双模态 IMM / 火控解耦 / 1.4 固件 Pitch 零点（`+21.0° / -21.0°`）的前提下，于独立仓库 `ruil08965-blip/test` 完成前端灯条识别、0° 垂直约束 BA、四面靶 90° 换板连续性门与配套参数迭代。
+- **核心改动**：
+  - **新增两侧灯条检测与亚像素端点精修模块**（`JF_vision/rm_auto_aim/armor_detector/{include/armor_detector/light_bar_detector.hpp,src/light_bar_detector.cpp}`）：
+    - 单遍 RGB 色差分割（`value_min` + `color_diff_min`）滤除白色金属靶底与环境背景，结合 `8×8` 局部峰值剪枝削去纸箱/胶带弱反光，仅回贴紧贴红/蓝光晕内的过曝白芯灯珠；
+    - 对单个轮廓内部像素做亮芯平方加权 PCA，轴向沿 IMU `image_up` 对齐，法向严格锁定亮芯质心抵抗单侧胶带/地面反光偏移；支持断裂 LED 灯珠同轴合并；
+    - 沿灯条主轴采用去白底色差响应 `max(0, sel - 0.85 * max(g, opp))` 做 3 点抛物线梯度峰值亚像素端点精修；
+    - 按长度比、平行度、中心连线正交度、透视宽高比、`reject_contained_light`（禁止跨板包含第三根同尺度灯条）及贪心一对一评分输出语义顺序 `P0=BL, P1=TL, P2=TR, P3=BR`（统一编号 `default_number: "3"`，直接复用下游 `NORMAL_4` 4 板 IMM）；内置可选同心环径向梯度中心复核（低曝光下默认关闭，背景杂灯多时可开）。
+  - **对称灯条 PnP 几何与双模式无缝切换**（`target_geometry.hpp`、`armor_detector.{hpp,cpp}`、`armor_detector_node.cpp`）：
+    - 新增 `TargetGeometry::lightBar(width_m, height_m)`，使 PnP 原点精确落在两灯条中心点；
+    - 新增 `detector.mode`（C++ 默认 `"led_digit"` 保持旧单测兼容，部署 YAML 默认 `"light_bar"`），`light_bar` 模式下跳过 ONNX LeNet 模型加载并支持全量 `light_bar.*` 动态调参。
+  - **四面靶车 90° 换板位姿连续性兼容**（`pose_continuity.{hpp,cpp}`、`test_pose_continuity.cpp`）：
+    - 新增 `allow_90deg_plate_switch`（C++ 默认 `false`，部署 YAML 设为 `true`）与 `plate_switch_yaw_tol_deg: 25.0`，在位置跳变合理前提下直接放行 `90°±25°` 相邻板切换、消除换板空窗，同时继续严格拦截 `180°` 翻转跳解与异常位置飞点。
+  - **配置与冒烟脚本同步更新**：
+    - `armor_detector_params.yaml`：切至 `detector.mode: "light_bar"`、`use_ba: true`、`pose.armor_pitch_deg: 0.0`、`min_edge_length_px: 4.0`、收短角点滤波时间常数（`12/30/3 ms`）、开启 `pnp_allow_90deg_plate_switch: true`；`light_bar.width_m: 0.135` / `light_bar.height_m: 0.055` 当前为占位值，实测卡尺尺寸后仅改 YAML 无需重编；
+    - `camera_driver_params.yaml`：`exposure_time` 由 `4000.0` 调低至 `1500.0 us`（推荐 `1000..2000 us` 区间）；
+    - `armor_solver_params.yaml`：`ekf.r_yaw: 6e-3`、`shooting_range_width: 0.102`、`shooting_range_height: 0.120`、`resistance: 0.030`（其余 `fdfb3d68` IMM 与火控解耦参数原样保留）；
+    - `RoboRTS-Base/roborts_base/config/base.yaml`：`timestamp_offset: 0.008`（Pitch 零点 `+21.0° / -21.0°` 保持不动）；
+    - `scripts/check_virtual_launch.py` 与 `scripts/check_pose_orientation.py`：兼容 `light_bar` 模式合成靶板帧并固定旧白底数字夹具显式参数。
+- **已执行验证（当前云端 Linux 环境无 ROS 2 Humble，已独立编译运行 C++17 核心测试与实拍照片验证）**：
+  - `g++ -std=c++17 -Wall -Werror -O3` 零告警编译并通过 4 组 GTest 共 `56/56` 项测试：`test_light_bar_detector`（`9/9`）、`test_pose_continuity`（`13/13`）、`test_corner_gate`（`17/17`）、`test_corner_stabilizer`（`17/17`）；
+  - 实拍新靶板照片（`1024×768`，含纸箱/透明胶带红光反光、过曝白芯与右上角粉色背景墙）验证：`center_check=false` 与 `center_check=true` 均精准唯一检出 `1` 块装甲板（置信度 `72.5%`），`P0..P3` 贴合两红灯条亮芯中心线、黄十字精准落在靶心 `3` 中心，`SOLVEPNP_IPPE` 重投影误差 `2.38 px` vs 镜像解 `12.22 px`（`5.1×` 清晰分离）；
+  - 代码风格通过 ROS 2 `ament_clang_format` 规则检查，新增/改动核心 C++ 文件通过 `cppcheck --enable=warning,performance,portability` 零告警，4 份 YAML 解析与 2 份 Python 脚本语法校验通过。
+- **尚待在实车 ROS 2 Humble 机器上执行的步骤**：
+  - 用游标卡尺实测新靶板两灯条中心距与单根灯条有效发光长度，填入 `armor_detector_params.yaml` 的 `light_bar.width_m` 与 `light_bar.height_m`（并根据敌方颜色确认 `detect_color: 0` 红 / `1` 蓝）；
+  - 执行 `AUTO_AIM_BUILD_TESTING=ON bash scripts/build_auto_aim.bash`、`colcon test` 与 `python3 scripts/check_virtual_launch.py` 完成全包 ROS 2 联编与实车低曝光联调。
+
 ## 2026-12-28：重构 `armor_solver` 为《双模态解耦 + 正反双假设并行滤波（IMM）》架构（根治单数字矩形 PnP 镜像二义性旋转靶甩飞）
 
 - **几何根因与边界**：

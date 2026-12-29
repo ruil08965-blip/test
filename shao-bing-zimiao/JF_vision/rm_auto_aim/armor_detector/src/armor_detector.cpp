@@ -531,6 +531,11 @@ cv::Mat Detector::preprocessImageWithBounds(const cv::Mat & input, cv::Rect & ac
 std::vector<Armor> Detector::detect(
   const cv::Mat & input, const cv::Rect & search_region, const std::vector<Armor> & predictions)
 {
+  if (detector_mode == "light_bar") {
+    armors_ = light_bar_detector.detect(
+      input, detect_color, image_up_, binary_img, debug_armors, search_region);
+    return armors_;
+  }
   armors_.clear();
   rm_interfaces::msg::DebugArmors fresh_debug;
   fresh_debug.data = std::move(debug_armors.data);

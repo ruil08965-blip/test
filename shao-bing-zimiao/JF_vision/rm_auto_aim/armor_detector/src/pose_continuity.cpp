@@ -45,6 +45,10 @@ void PoseContinuityOptions::validate() const
       throw std::invalid_argument("Pose continuity thresholds must be finite and positive");
   if (max_consecutive_rejections < 0 || max_consecutive_rejections > 50)
     throw std::invalid_argument("Pose continuity max_consecutive_rejections must be in [0, 50]");
+  if (
+    !std::isfinite(plate_switch_yaw_tol_deg) || plate_switch_yaw_tol_deg <= 0.0 ||
+    plate_switch_yaw_tol_deg >= 45.0)
+    throw std::invalid_argument("Pose continuity plate_switch_yaw_tol_deg must be in (0, 45)");
 }
 
 PoseContinuityGate::PoseContinuityGate(const PoseContinuityOptions & options) : options_(options)
@@ -175,7 +179,11 @@ std::vector<bool> PoseContinuityGate::filter(
     const double allowed_yaw =
       (options_.max_yaw_step_deg + options_.max_yaw_rate_deg_s * best_dt) * kDegToRad;
     const double yaw_step = std::abs(wrapRadians(world_yaws[index] - state.yaw));
-    if (best_distance > allowed_position || yaw_step > allowed_yaw) {
+    const double switch_yaw_delta = std::abs(yaw_step - 0.5 * kPi);
+    const bool plausible_90deg_switch =
+      options_.allow_90deg_plate_switch && best_distance <= allowed_position &&
+      switch_yaw_delta <= options_.plate_switch_yaw_tol_deg * kDegToRad;
+    if (best_distance > allowed_position || (yaw_step > allowed_yaw && !plausible_90deg_switch)) {
       if (options_.max_consecutive_rejections > 0) {
         const auto & pos = world_positions[index];
         bool consistent_pending = false;
