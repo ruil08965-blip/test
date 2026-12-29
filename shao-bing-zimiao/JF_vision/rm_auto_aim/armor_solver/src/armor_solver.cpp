@@ -538,7 +538,7 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
           ap.head<2>().norm() < min_xy_distance_) {
           continue;
         }
-        double w_scale_i = 0.58;
+        double w_scale_i = 0.46;
         if (target.armors_num > 0) {
           const double sight_yaw_i = std::atan2(ap.y(), ap.x());
           const double plate_yaw_i =
@@ -559,9 +559,10 @@ rm_interfaces::msg::GimbalCmd Solver::solve(
         calcYawAndPitch(ap, rpy_, plate_yaw_raw, plate_pitch_raw);
         const double plate_hit_yaw = angles::normalize_angle(plate_yaw_raw + yaw_offset);
         const double plate_hit_pitch = plate_pitch_raw + pitch_offset;
+        // 中心锁相位点射不做 1.15x 退出滞回放宽，避免板尾离窗瞬间补出擦底盘尾弹
         if (isOnTarget(
-              pred_gimbal_yaw, pred_gimbal_pitch, plate_hit_yaw, plate_hit_pitch, ap.norm(),
-              last_fire_advice_, w_scale_i)) {
+              pred_gimbal_yaw, pred_gimbal_pitch, plate_hit_yaw, plate_hit_pitch, ap.norm(), false,
+              w_scale_i)) {
           fire_on_hit = true;
           break;
         }
@@ -730,8 +731,11 @@ bool Solver::isOnTarget(
   double shooting_range_yaw =
     std::abs(atan2((shooting_range_w_ * w_factor * scale) / 2.0, distance));
   double shooting_range_pitch = std::abs(atan2((shooting_range_h_ * scale) / 2.0, distance));
-  // Limit the shooting area to 1 degree (scaled by oblique width & hold) to avoid not shooting at long distance
-  const double min_yaw_rad = (1.0 * scale * std::clamp(w_factor, 0.35, 1.0)) * M_PI / 180.0;
+  // Limit the shooting area to 1 degree for TRACKING_ARMOR, and keep a tighter floor for narrow
+  // TRACKING_CENTER phase windows so 3..5m spinning targets do not trigger early/late on chassis.
+  const double base_min_deg = w_factor <= 0.60 ? 0.45 : 1.0;
+  const double min_yaw_rad =
+    (base_min_deg * scale * std::clamp(w_factor, 0.35, 1.0)) * M_PI / 180.0;
   const double min_pitch_rad = (1.0 * scale) * M_PI / 180.0;
   shooting_range_yaw = std::max(shooting_range_yaw, min_yaw_rad);
   shooting_range_pitch = std::max(shooting_range_pitch, min_pitch_rad);

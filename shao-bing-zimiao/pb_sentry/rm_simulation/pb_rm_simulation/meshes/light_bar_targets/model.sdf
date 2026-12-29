@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<sdf version="1.6">
+  <model name="light_bar_targets">
+    <static>true</static>
+    <link name="panel">
+      <visual name="visual">
+        <geometry><mesh><uri>model://light_bar_targets/meshes/lb_quad.dae</uri></mesh></geometry>
+      </visual>
+    </link>
+  </model>
+</sdf>

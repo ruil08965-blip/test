@@ -402,11 +402,28 @@ void Tracker::updateImm(
     const bool multi_plate_angle_sum = (last_matched_theta_abs_ + theta_abs_cur) >= 0.52;
     const bool backward_overlap_ghost = spin_active_ && (d_perp * confirmed_spin_sign_ < 0.0) &&
                                         last_jump_stamp_ > 0.0 && (stamp - last_jump_stamp_) < 0.45;
+    bool confirmed_spin_next_plate = false;
+    if (spin_active_ && has_matched_plate_pos_ && confirmed_spin_sign_ != 0.0) {
+      const auto & ha = spin_hypos_[active_spin_idx_];
+      const double step_yaw_pred =
+        -confirmed_spin_sign_ * (2.0 * M_PI / static_cast<double>(tracked_armors_num));
+      const double pred_next_yaw = ha.state(6) + step_yaw_pred;
+      const double r_next =
+        (tracked_armors_num == ArmorsNum::NORMAL_4) ? ha.another_r : ha.state(8);
+      const Eigen::Vector2d pred_next_xy(
+        ha.state(0) - r_next * std::cos(pred_next_yaw),
+        ha.state(2) - r_next * std::sin(pred_next_yaw));
+      const double next_err = (pred_next_xy - Eigen::Vector2d(p.x, p.y)).norm();
+      confirmed_spin_next_plate =
+        !backward_overlap_ghost && dz_from_last < 0.20 && (d_perp * confirmed_spin_sign_) >= 0.12 &&
+        min_position_diff >= 0.15 && next_err < std::min(0.28, min_position_diff * 0.85);
+    }
     const bool is_spatial_jump =
-      !backward_overlap_ghost && has_matched_plate_pos_ && multi_plate_angle_sum &&
-      dz_from_last < 0.20 && age <= 0.085 && pos_from_last_xy >= 0.19 &&
-      pos_from_last_xy <= jump_xy_max && std::abs(d_perp) >= 0.15 && jump_perp_speed >= 3.6 &&
-      ((!spin_active_ && plate_pred_diff >= 0.15) || (spin_active_ && min_position_diff >= 0.15));
+      confirmed_spin_next_plate ||
+      (!backward_overlap_ghost && has_matched_plate_pos_ && multi_plate_angle_sum &&
+       dz_from_last < 0.20 && age <= 0.085 && pos_from_last_xy >= 0.19 &&
+       pos_from_last_xy <= jump_xy_max && std::abs(d_perp) >= 0.15 && jump_perp_speed >= 3.6 &&
+       ((!spin_active_ && plate_pred_diff >= 0.15) || (spin_active_ && min_position_diff >= 0.15)));
 
     if (backward_overlap_ghost && min_position_diff >= 0.15) {
       // 双板 ±45° 交叠区刚向前切入新板后，旧退场板偶发回闪 1 帧：直接忽略旧板残影，保持新板角速度与车心不回跳
@@ -474,13 +491,14 @@ void Tracker::updateImm(
       } else if (!first_or_reversed_spin && last_jump_stamp_ > 0.0) {
         const double dt_jump = stamp - last_jump_stamp_;
         if (dt_jump > 0.08 && dt_jump < 1.20) {
-          const double omega_sector =
-            spin_sign * (2.0 * M_PI / static_cast<double>(tracked_armors_num)) / dt_jump;
-          if (spin_sign * hw.state(7) < 0.70 * std::abs(omega_sector)) {
-            hw.state(7) =
-              0.35 * hw.state(7) +
-              0.65 * std::clamp(omega_sector, -max_angular_velocity, max_angular_velocity);
+          const double omega_sector = std::clamp(
+            spin_sign * (2.0 * M_PI / static_cast<double>(tracked_armors_num)) / dt_jump,
+            -max_angular_velocity, max_angular_velocity);
+          if (spin_sign * hw.state(7) < 0.75 * std::abs(omega_sector)) {
+            hw.state(7) = 0.35 * hw.state(7) + 0.65 * omega_sector;
             hw.ekf->resetStateVariance(7, 1.5);
+          } else if (std::abs(hw.state(7) - omega_sector) > 0.15 * std::abs(omega_sector)) {
+            hw.state(7) = 0.75 * hw.state(7) + 0.25 * omega_sector;
           }
         }
       }

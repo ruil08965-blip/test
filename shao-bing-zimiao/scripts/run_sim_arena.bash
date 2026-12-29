@@ -10,6 +10,7 @@ source scripts/env_auto_aim.bash
 
 GAZEBO_GUI="true"
 ENEMY_COLOR="blue"
+TARGET_TYPE="light_bar"
 CAM_FPS="90.0"
 CAM_WIDTH="640"
 CAM_HEIGHT="480"
@@ -37,6 +38,12 @@ for arg in "$@"; do
       ;;
     --blue)
       ENEMY_COLOR="blue"
+      ;;
+    --light-bar)
+      TARGET_TYPE="light_bar"
+      ;;
+    --led-digit)
+      TARGET_TYPE="led_digit"
       ;;
     --scan)
       SCAN_IDLE="true"
@@ -79,12 +86,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-echo "启动 RMUL 2026 纯自瞄高帧率仿真 [空旷场地/无导航 | 敌方=$ENEMY_COLOR | 相机=${CAM_WIDTH}x${CAM_HEIGHT}@${CAM_FPS}Hz | Gazebo 3D=$GAZEBO_GUI]..."
+echo "启动 RMUL 2026 纯自瞄高帧率仿真 [空旷场地/无导航 | 靶板=$TARGET_TYPE | 敌方=$ENEMY_COLOR | 相机=${CAM_WIDTH}x${CAM_HEIGHT}@${CAM_FPS}Hz | Gazebo 3D=$GAZEBO_GUI]..."
 
 ros2 launch rm_nav_bringup bringup_sim_auto_aim.launch.py \
   gazebo_gui:="$GAZEBO_GUI" \
   spawn_targets:=true \
   enemy_color:="$ENEMY_COLOR" \
+  target_type:="$TARGET_TYPE" \
   cam_fps:="$CAM_FPS" \
   cam_width:="$CAM_WIDTH" \
   cam_height:="$CAM_HEIGHT" \

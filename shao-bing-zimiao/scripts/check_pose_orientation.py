@@ -27,8 +27,18 @@ import yaml
 def main():
     root = Path(__file__).resolve().parents[1]
     detector_config = yaml.safe_load((root / 'JF_vision/rm_bringup/config/node_params/armor_detector_params.yaml').read_text())['/**']['ros__parameters']
-    tracking_enabled = detector_config.get('tracking', {}).get('enabled', False)
-    selection_enabled = detector_config.get('selection', {}).get('enabled', True)
+    tracking_cfg = detector_config.get('tracking', {})
+    selection_cfg = detector_config.get('selection', {})
+    tracking_enabled = tracking_cfg.get('enabled', False)
+    selection_enabled = selection_cfg.get('enabled', True)
+    requires_confirmation = (
+        (tracking_enabled and (
+            int(tracking_cfg.get('min_observations', 2)) > 1
+            or float(tracking_cfg.get('confirm_time', 0.04)) > 0.0))
+        or (selection_enabled and (
+            int(selection_cfg.get('min_observations', 2)) > 1
+            or float(selection_cfg.get('confirm_time', 0.0)) > 0.0))
+    )
     registration_enabled = detector_config.get('registration', {}).get('enabled', False)
     # A dedicated loopback-only DDS domain keeps the check separate from a running robot.
     os.environ['ROS_DOMAIN_ID'] = str(40 + os.getpid() % 120)
@@ -44,7 +54,9 @@ def main():
         '-p', 'detector.mode:=led_digit',
         '-p', 'use_ba:=false',
         '-p', 'digit.foreground_mode:=white',
+        '-p', 'digit.led_physical_check_enabled:=false',
         '-p', 'classifier_model:=package://armor_detector/model/lenet.onnx',
+        '-p', 'classifier_labels:=package://armor_detector/model/label.txt',
     ]
     if not registration_enabled:
         missing_template = output / 'intentionally-missing-template.png'
@@ -64,7 +76,7 @@ def main():
                'fixture_not_a_metric_accuracy_measurement': True,
                'latest_armors': 0, 'size_mismatch_rejected': False,
                'blank_frame_no_stale_pose': False,
-               'mode_color_change_requires_confirmation': tracking_enabled or selection_enabled,
+               'mode_color_change_requires_confirmation': requires_confirmation,
                'missing_exact_frame_responses': 0,
                'invalid_digit_parameter_rejected': False, 'geometry_is_read_only': False}
     try:
@@ -337,7 +349,7 @@ def main():
                 first_blue_count, first_blue_stamp = publish_frame_once(image)
                 # Natural track expiry would also emit an empty list and could
                 # hide the mode-reset bug. Only grade a still-live red history.
-                if (tracking_enabled or selection_enabled) and (first_blue_stamp - red_stamp) / 1e9 >= 0.25:
+                if requires_confirmation and (first_blue_stamp - red_stamp) / 1e9 >= 0.25:
                     raise FrameResponseTimeout('Mode transition exceeded the production coast window')
                 break
             except FrameResponseTimeout:
@@ -350,7 +362,7 @@ def main():
             'first_blue_after_mode': first_blue_count}
         summary['mode_lifecycle_stamp_gap_seconds'] = (first_blue_stamp - red_stamp) / 1e9
         summary['mode_color_change_behaves_as_configured'] = (
-            first_blue_count == 0 if (tracking_enabled or selection_enabled) else first_blue_count > 0)
+            first_blue_count == 0 if requires_confirmation else first_blue_count > 0)
         if not summary['mode_color_change_behaves_as_configured']:
             raise RuntimeError('Mode transition did not match the configured 2D tracking route: '
                                + json.dumps(summary['mode_lifecycle_frame_counts']))

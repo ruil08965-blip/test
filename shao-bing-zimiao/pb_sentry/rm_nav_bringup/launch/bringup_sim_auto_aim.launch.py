@@ -42,12 +42,17 @@ def _build_launch_actions(context):
     enemy_color = LaunchConfiguration("enemy_color").perform(context).lower()
     if enemy_color not in ("blue", "red"):
         raise RuntimeError(f"enemy_color must be 'blue' or 'red', got {enemy_color!r}")
+    target_type = LaunchConfiguration("target_type").perform(context).lower()
+    if target_type not in ("light_bar", "led_digit"):
+        raise RuntimeError(f"target_type must be 'light_bar' or 'led_digit', got {target_type!r}")
     detect_color_id = 1 if enemy_color == "blue" else 0
     cam_fps = LaunchConfiguration("cam_fps").perform(context)
     cam_width = int(LaunchConfiguration("cam_width").perform(context))
     cam_height = int(LaunchConfiguration("cam_height").perform(context))
     scan_when_idle = LaunchConfiguration("scan_when_idle").perform(context).lower() == "true"
     spinner_wz = float(LaunchConfiguration("spinner_wz").perform(context))
+    spinner_x = LaunchConfiguration("spinner_x").perform(context)
+    spinner_y = LaunchConfiguration("spinner_y").perform(context)
     mover_vy = float(LaunchConfiguration("mover_vy").perform(context))
 
     with open(os.path.join(rm_bringup_dir, "config", "launch_params.yaml")) as f:
@@ -75,7 +80,8 @@ def _build_launch_actions(context):
     robot_description = ParameterValue(clean_urdf, value_type=str)
 
     world_path = os.path.join(pb_rm_sim_dir, "world", "RMUL_2026_world", "RMUL_2026_pure_aim.world")
-    targets_dir = os.path.join(pb_rm_sim_dir, "meshes", "led_targets", "targets")
+    target_model_folder = "light_bar_targets" if target_type == "light_bar" else "led_targets"
+    targets_dir = os.path.join(pb_rm_sim_dir, "meshes", target_model_folder, "targets")
 
     real_launch_dir = os.path.dirname(os.path.realpath(__file__))
     workspace_root = os.path.abspath(os.path.join(real_launch_dir, "..", "..", ".."))
@@ -158,7 +164,7 @@ def _build_launch_actions(context):
     if spawn_targets:
         target_spawns = [
             ("target_static",  f"target_static_{enemy_color}.sdf",  "3.50", "0.00",  "0.0", "0.0"),
-            ("target_spinner", f"target_spinner_{enemy_color}.sdf", "3.15", "1.85",  "0.0", "0.0"),
+            ("target_spinner", f"target_spinner_{enemy_color}.sdf", spinner_x, spinner_y, "0.0", "0.0"),
             ("target_mover",   f"target_mover_{enemy_color}.sdf",   "3.15", "-2.05", "0.0", "0.0"),
         ]
         target_nodes = []
@@ -177,6 +183,11 @@ def _build_launch_actions(context):
             )
         actions.append(TimerAction(period=1.8, actions=target_nodes))
 
+    # Match simulated hit-box and aerodynamic drag to the selected target plate & armor_solver_params.yaml
+    armor_half_w = 0.0675 if target_type == "light_bar" else 0.080
+    armor_half_h = 0.0750 if target_type == "light_bar" else 0.080
+    bullet_drag = 0.030
+
     actions.append(
         TimerAction(
             period=2.0,
@@ -190,6 +201,9 @@ def _build_launch_actions(context):
                         "-p", f"scan_when_idle:={'true' if scan_when_idle else 'false'}",
                         "-p", f"spinner_wz:={spinner_wz}",
                         "-p", f"mover_vy:={mover_vy}",
+                        "-p", f"armor_half_width:={armor_half_w}",
+                        "-p", f"armor_half_height:={armor_half_h}",
+                        "-p", f"bullet_resistance:={bullet_drag}",
                     ],
                     output="screen",
                 )
@@ -204,16 +218,22 @@ def _build_launch_actions(context):
         "use_sim_time": True,
         "target_frame": "aim_odom",
         "detect_color": detect_color_id,
+        "detector.mode": target_type,
         "preview.max_fps": 120.0,
     }
+    if target_type == "led_digit":
+        detector_overrides["use_ba"] = False
     if cam_width <= 680:
         # Scale pixel-area thresholds proportionally for high-FPS 640x480 sim camera (same 31.45deg HFOV)
         detector_overrides.update({
             "digit.min_area": 45,
             "digit.min_side": 3,
             "digit.local_seed_radius_px": 36,
+            "light_bar.min_area_px": 8,
+            "light_bar.min_length_px": 5.0,
+            "light_bar.local_seed_radius_px": 32,
             "pose.min_edge_length_px": 3.0,
-            "stabilization.gate_min_area_px": 45.0,
+            "stabilization.gate_min_area_px": 25.0 if target_type == "light_bar" else 45.0,
             "stabilization.gate_min_edge_px": 3.0,
         })
     elif cam_width < 1000:
@@ -221,8 +241,11 @@ def _build_launch_actions(context):
             "digit.min_area": 70,
             "digit.min_side": 4,
             "digit.local_seed_radius_px": 48,
+            "light_bar.min_area_px": 10,
+            "light_bar.min_length_px": 5.5,
+            "light_bar.local_seed_radius_px": 40,
             "pose.min_edge_length_px": 4.0,
-            "stabilization.gate_min_area_px": 70.0,
+            "stabilization.gate_min_area_px": 35.0 if target_type == "light_bar" else 70.0,
             "stabilization.gate_min_edge_px": 4.0,
         })
 
@@ -275,9 +298,11 @@ def _build_launch_actions(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("spawn_targets", default_value="true",
-                              description="Spawn 3 enemy LED targets (static, spinner, mover)"),
+                              description="Spawn 3 enemy targets (static, spinner, mover)"),
         DeclareLaunchArgument("enemy_color", default_value="blue",
-                              description="Enemy LED target color & detector color: blue or red"),
+                              description="Enemy target color & detector color: blue or red"),
+        DeclareLaunchArgument("target_type", default_value="light_bar",
+                              description="Target plate model: light_bar (new 135x150mm concentric-ring) or led_digit (legacy 160x160mm)"),
         DeclareLaunchArgument("gazebo_gui", default_value="true",
                               description="Show Gazebo Classic 3D GUI client"),
         DeclareLaunchArgument("cam_fps", default_value="90.0",
@@ -290,6 +315,10 @@ def generate_launch_description():
                               description="Slowly rotate gimbal yaw to search when no target is visible"),
         DeclareLaunchArgument("spinner_wz", default_value="3.0",
                               description="Spinning 4-armor target angular speed (rad/s)"),
+        DeclareLaunchArgument("spinner_x", default_value="3.15",
+                              description="Spinning target initial X coordinate in world (m)"),
+        DeclareLaunchArgument("spinner_y", default_value="1.85",
+                              description="Spinning target initial Y coordinate in world (m)"),
         DeclareLaunchArgument("mover_vy", default_value="0.9",
                               description="Reciprocating moving target speed (m/s)"),
         OpaqueFunction(function=_build_launch_actions),

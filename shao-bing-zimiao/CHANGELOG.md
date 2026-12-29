@@ -21,14 +21,23 @@
     - `camera_driver_params.yaml`：`exposure_time` 由 `4000.0` 调低至 `1500.0 us`（推荐 `1000..2000 us` 区间）；
     - `armor_solver_params.yaml`：`ekf.r_yaw: 6e-3`、`shooting_range_width: 0.102`、`shooting_range_height: 0.120`、`resistance: 0.030`（其余 `fdfb3d68` IMM 与火控解耦参数原样保留）；
     - `RoboRTS-Base/roborts_base/config/base.yaml`：`timestamp_offset: 0.008`（Pitch 零点 `+21.0° / -21.0°` 保持不动）；
-    - `scripts/check_virtual_launch.py` 与 `scripts/check_pose_orientation.py`：兼容 `light_bar` 模式合成靶板帧并固定旧白底数字夹具显式参数。
-- **已执行验证（当前云端 Linux 环境无 ROS 2 Humble，已独立编译运行 C++17 核心测试与实拍照片验证）**：
-  - `g++ -std=c++17 -Wall -Werror -O3` 零告警编译并通过 4 组 GTest 共 `56/56` 项测试：`test_light_bar_detector`（`9/9`）、`test_pose_continuity`（`13/13`）、`test_corner_gate`（`17/17`）、`test_corner_stabilizer`（`17/17`）；
-  - 实拍新靶板照片（`1024×768`，含纸箱/透明胶带红光反光、过曝白芯与右上角粉色背景墙）验证：`center_check=false` 与 `center_check=true` 均精准唯一检出 `1` 块装甲板（置信度 `72.5%`），`P0..P3` 贴合两红灯条亮芯中心线、黄十字精准落在靶心 `3` 中心，`SOLVEPNP_IPPE` 重投影误差 `2.38 px` vs 镜像解 `12.22 px`（`5.1×` 清晰分离）；
-  - 代码风格通过 ROS 2 `ament_clang_format` 规则检查，新增/改动核心 C++ 文件通过 `cppcheck --enable=warning,performance,portability` 零告警，4 份 YAML 解析与 2 份 Python 脚本语法校验通过。
-- **尚待在实车 ROS 2 Humble 机器上执行的步骤**：
-  - 用游标卡尺实测新靶板两灯条中心距与单根灯条有效发光长度，填入 `armor_detector_params.yaml` 的 `light_bar.width_m` 与 `light_bar.height_m`（并根据敌方颜色确认 `detect_color: 0` 红 / `1` 蓝）；
-  - 执行 `AUTO_AIM_BUILD_TESTING=ON bash scripts/build_auto_aim.bash`、`colcon test` 与 `python3 scripts/check_virtual_launch.py` 完成全包 ROS 2 联编与实车低曝光联调。
+    - `scripts/check_virtual_launch.py` 与 `scripts/check_pose_orientation.py`：兼容 `light_bar` 模式合成靶板帧并显式固定旧白底数字夹具分类标签与参数。
+  - **Gazebo Classic 11 仿真新靶车适配与一键双模式切换**（`pb_sentry/rm_simulation/pb_rm_simulation/scripts/generate_light_bar_targets.py`、`meshes/light_bar_targets/`、`pb_sentry/rm_nav_bringup/launch/bringup_sim_auto_aim.launch.py`、`scripts/sim_arena_controller.py`、`scripts/run_sim_arena.bash`）：
+    - 新增标准库纯 Python 贴图与 SDF 生成脚本 `generate_light_bar_targets.py`（自动读取 `armor_detector_params.yaml` 中的 `light_bar.width_m` / `light_bar.height_m` 生成 `135×150 mm` 同心环金属灰底 + 两侧红/蓝发光灯条材质与 `target_{static,spinner,mover}_{blue,red}.sdf`，明日卡尺实测改完 YAML 后重跑该脚本即可同步 3D 靶车尺寸）；
+    - `bringup_sim_auto_aim.launch.py` 与 `run_sim_arena.bash` 默认启用新灯条靶车（`target_type:=light_bar` / `--light-bar`），保留 `target_type:=led_digit` / `--led-digit` 向后兼容，并支持 `spinner_x` / `spinner_y` 自定义旋转靶距离；`sim_arena_controller.py` 参数化 `armor_half_width: 0.0675`、`armor_half_height: 0.0750`、`bullet_resistance: 0.030`。
+  - **3.2 m / 0.5 转/秒 四面垂直旋转靶换面稳锁与满射频火控微调**（`JF_vision/rm_auto_aim/armor_solver/src/{armor_tracker.cpp,armor_solver.cpp}`）：
+    - `Tracker::updateImm` 在已确认旋向（`spin_active_ == true`）时新增 90° 下一板三维几何接力判定 `confirmed_spin_next_plate` 与换面周期角速度轻度融合，消除中远距换面偶发掉回模态 A 单板模式的空窗；
+    - `Solver` 在保持每块过中板均正常触发开火（满射频 ~2 发/秒 @ 0.5 转/秒，不加单拍过零/长不应期限制）的前提下，将 `TRACKING_CENTER` 相位横向比例由 `0.58` 微收至 `0.46`、取消中心锁退出时的 `1.15×` 滞回放宽，并将窄相位窗保底最小偏航角由 `1.0°` 收至 `0.45° * w_factor`，抑制板尾离窗擦底盘尾弹。
+- **已执行完整 ROS 2 Humble + Gazebo Classic 11 编译、单测、冒烟与实弹仿真验证**：
+  - **全包编译与单元测试**：全套自瞄、底座与仿真包在 ROS 2 Humble 下 `-DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release` 洁净通过；`colcon test` 中 `armor_detector` **`366` 项测试 `0` 失败**（含 `test_light_bar_detector`、`test_pose_continuity`、`ament_clang_format`、`cppcheck`、`xmllint`），`armor_solver` **`80` 项测试 `0` 失败**（含 `test_stage1_4m_optimizations`、`ament_clang_format`、`cppcheck`、`xmllint`）；
+  - **端到端冒烟与实拍图验证**：`python3 scripts/check_pose_orientation.py` 与 `python3 scripts/check_virtual_launch.py`（实车 `auto_aim.launch.py` `light_bar` 模式虚拟串口全链路，`"armors": 1, "tracking": true, "target_id": "3", "passed": true`）全部通过；实拍新靶板照片（`1024×768`）唯一检出靶心，IPPE 重投影误差 `2.38 px` vs 镜像解 `12.22 px`；
+  - **Gazebo Classic 11 实弹弹道基准测试（重点 `3.2 m`、`±0.5 转/秒 = ±3.1416 rad/s` 四面旋转靶）**：
+    - **靶心 `3.20 m`（板面 `2.95 m`），红方逆时针 `+0.5 转/秒`**：连续两轮 **`44/44 = 100.0%`**、**`45/45 = 100.0%`**（`0` 脱靶，识别率 `96.6%~97.4%`，`CONT_rej = 0`，`mean_dy = +1.04~+1.60 cm`，`mean_dz = -0.20~+0.18 cm`）；
+    - **板面 `3.20 m`（靶心 `3.45 m`），红方逆时针 `+0.5 转/秒`**：**`45/47 = 95.74%` ~ `31/31 = 100.0%`**（初版 `84.48%`，识别率 `99.4%~99.5%`，`CONT_rej = 0`，`mean_dz = +0.18~+0.20 cm`）；
+    - **板面 `3.20 m`（靶心 `3.45 m`），蓝方顺时针 `-0.5 转/秒`**：**`43/44 = 97.73%`**（另一轮含初锁瞬态 `44/49 = 89.80%`、稳态后 35 发 `34/35 = 97.1%`；识别率 `98.3%~99.3%`，`CONT_rej = 0`，`mean_dz = +0.05~+0.10 cm`）；
+    - **其余场景对照**：`2.0 m` 静止靶 **`62/62 = 100.0%`**、`2.2 m` `3.0 rad/s` 旋转靶 **`19/19 = 100.0%`**、`0.9 m/s` 往复平移靶 **`64/78 = 82.1%`**（双面同屏识别零跨板误配）、`2.2 m` `6.5 rad/s` 高速旋转压测 **`70.8% ~ 81.1%`**。
+- **明日实车上机前仅需确认的步骤**：
+  - 用游标卡尺实测新靶板两灯条中心距与单根灯条有效发光长度，填入 `armor_detector_params.yaml` 的 `light_bar.width_m` 与 `light_bar.height_m`（并根据敌方颜色设置 `detect_color: 0` 红 / `1` 蓝；若需同步仿真 3D 靶板尺寸，运行一次 `python3 pb_sentry/rm_simulation/pb_rm_simulation/scripts/generate_light_bar_targets.py`）。
 
 ## 2026-12-28：重构 `armor_solver` 为《双模态解耦 + 正反双假设并行滤波（IMM）》架构（根治单数字矩形 PnP 镜像二义性旋转靶甩飞）
 

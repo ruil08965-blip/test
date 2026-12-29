@@ -176,6 +176,9 @@ class SimArenaController(Node):
         self.mover_x = float(self.declare_parameter("mover_x", 3.15).value)
         self.mover_y_min = float(self.declare_parameter("mover_y_min", -3.05).value)
         self.mover_y_max = float(self.declare_parameter("mover_y_max", -1.15).value)
+        self.armor_half_width = float(self.declare_parameter("armor_half_width", 0.0675).value)
+        self.armor_half_height = float(self.declare_parameter("armor_half_height", 0.0750).value)
+        self.bullet_resistance = float(self.declare_parameter("bullet_resistance", 0.030).value)
 
         # Robot & gimbal state (world-frame gyro-stabilized gimbal command)
         self.joint_yaw = 0.0
@@ -679,9 +682,12 @@ class SimArenaController(Node):
         dz = p1[2] - z0
 
         best = None  # (t, world_pos, kind, info)
-        half_board = 0.080  # Exact 160x160mm visual armor board half-size
+        half_w = self.armor_half_width   # Half physical plate width (0.0675m for 135mm light-bar plate)
+        half_h = self.armor_half_height  # Half physical plate height (0.075m for 150mm light-bar plate)
+        plate_zmin = 0.25 - half_h
+        plate_zmax = 0.25 + half_h
 
-        # 1) All 3 enemy targets (exact visual geometry from generate_led_targets.py)
+        # 1) All 3 enemy targets (exact visual geometry from generate_light_bar_targets.py / generate_led_targets.py)
         for key in ("static_3", "spinner_7", "mover_1"):
             center, tyaw, rad = self._target_pose_at(key, now_ns)
             # Fast broadphase bounding sphere check around target
@@ -698,15 +704,15 @@ class SimArenaController(Node):
             ly0 = -s * rx0 + c * ry0
             ldx = c * dx + s * dy
             ldy = -s * dx + c * dy
-            r_face = rad + 0.007  # Exact LED quad plane
+            r_face = rad + 0.007  # Exact front armor face plane
 
-            # 1a) Four front-facing 160x160mm LED armor plate surfaces (strict outward normal check)
+            # 1a) Four front-facing armor plate surfaces (strict outward normal check)
             if ldx < -1e-6:
                 t = (r_face - lx0) / ldx
                 if 0.0 <= t <= 1.0 and (best is None or t < best[0]):
                     ly = ly0 + t * ldy
                     lz = z0 + t * dz
-                    if abs(ly) <= half_board and abs(lz - 0.25) <= half_board:
+                    if abs(ly) <= half_w and abs(lz - 0.25) <= half_h:
                         wp = (x0 + t * dx, y0 + t * dy, lz)
                         best = (t, wp, key, {
                             "target": key, "local_xy": (r_face, ly), "local_norm_xy": (1.0, 0.0),
@@ -717,7 +723,7 @@ class SimArenaController(Node):
                 if 0.0 <= t <= 1.0 and (best is None or t < best[0]):
                     ly = ly0 + t * ldy
                     lz = z0 + t * dz
-                    if abs(ly) <= half_board and abs(lz - 0.25) <= half_board:
+                    if abs(ly) <= half_w and abs(lz - 0.25) <= half_h:
                         wp = (x0 + t * dx, y0 + t * dy, lz)
                         best = (t, wp, key, {
                             "target": key, "local_xy": (-r_face, ly), "local_norm_xy": (-1.0, 0.0),
@@ -728,7 +734,7 @@ class SimArenaController(Node):
                 if 0.0 <= t <= 1.0 and (best is None or t < best[0]):
                     lx = lx0 + t * ldx
                     lz = z0 + t * dz
-                    if abs(lx) <= half_board and abs(lz - 0.25) <= half_board:
+                    if abs(lx) <= half_w and abs(lz - 0.25) <= half_h:
                         wp = (x0 + t * dx, y0 + t * dy, lz)
                         best = (t, wp, key, {
                             "target": key, "local_xy": (lx, r_face), "local_norm_xy": (0.0, 1.0),
@@ -739,7 +745,7 @@ class SimArenaController(Node):
                 if 0.0 <= t <= 1.0 and (best is None or t < best[0]):
                     lx = lx0 + t * ldx
                     lz = z0 + t * dz
-                    if abs(lx) <= half_board and abs(lz - 0.25) <= half_board:
+                    if abs(lx) <= half_w and abs(lz - 0.25) <= half_h:
                         wp = (x0 + t * dx, y0 + t * dy, lz)
                         best = (t, wp, key, {
                             "target": key, "local_xy": (lx, -r_face), "local_norm_xy": (0.0, -1.0),
@@ -748,10 +754,10 @@ class SimArenaController(Node):
 
             # 1b) Armor backing casings (hitting back/side of a plate = MISS chassis, never front HIT)
             plate_boxes = (
-                (rad - 0.006, rad + 0.006, -half_board, half_board, 0.170, 0.330),
-                (-rad - 0.006, -rad + 0.006, -half_board, half_board, 0.170, 0.330),
-                (-half_board, half_board, rad - 0.006, rad + 0.006, 0.170, 0.330),
-                (-half_board, half_board, -rad - 0.006, -rad + 0.006, 0.170, 0.330),
+                (rad - 0.006, rad + 0.006, -half_w, half_w, plate_zmin, plate_zmax),
+                (-rad - 0.006, -rad + 0.006, -half_w, half_w, plate_zmin, plate_zmax),
+                (-half_w, half_w, rad - 0.006, rad + 0.006, plate_zmin, plate_zmax),
+                (-half_w, half_w, -rad - 0.006, -rad + 0.006, plate_zmin, plate_zmax),
             )
             # 1c) Exact chassis lower box (pose z=0.12, size (rad*1.7, rad*1.7, 0.18))
             ch_h = rad * 0.85
@@ -849,7 +855,7 @@ class SimArenaController(Node):
             self.last_miss_label = kind
 
     def _step_bullets(self, dt: float, now_ns: int):
-        r = self.BULLET_RESISTANCE
+        r = self.bullet_resistance
         g = self.BULLET_GRAVITY
         substeps = 2
         sub_dt = dt / substeps

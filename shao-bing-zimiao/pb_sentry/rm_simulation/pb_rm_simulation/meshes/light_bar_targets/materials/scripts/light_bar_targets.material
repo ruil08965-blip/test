@@ -1,0 +1,31 @@
+material LightBarTarget/blue
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture lb_blue.png
+        filtering trilinear
+      }
+    }
+  }
+}
+
+material LightBarTarget/red
+{
+  technique
+  {
+    pass
+    {
+      lighting off
+      texture_unit
+      {
+        texture lb_red.png
+        filtering trilinear
+      }
+    }
+  }
+}
